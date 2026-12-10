@@ -77,7 +77,7 @@ describe('imfListDatabases', () => {
     const result = await imfListDatabases.handler(input, ctx);
 
     expect(result.total_count).toBe(3);
-    expect(result.dataflows.map((d) => d.id)).toEqual(['WEO', 'BOP', 'CPI']);
+    expect(result.dataflows.map((d) => d.id)).toEqual(['BOP', 'CPI', 'WEO']);
   });
 
   it('includes vintage dataflows when include_vintages=true', async () => {
@@ -87,6 +87,29 @@ describe('imfListDatabases', () => {
 
     expect(result.total_count).toBe(4);
     expect(result.dataflows.some((d) => d.id === 'WEO_2025_OCT_VINTAGE')).toBe(true);
+  });
+
+  it('pages the same catalog order across a refresh with permuted upstream rows', async () => {
+    const rows = [
+      ...MOCK_DATAFLOWS,
+      { id: 'CPI', agencyId: 'IMF.STA', version: '1.0.0', name: 'Earlier CPI' },
+      { id: 'CPI', agencyId: 'IMF.RES', version: '2.0.0', name: 'Research CPI' },
+    ];
+    mockSvc.fetchDataflows.mockResolvedValueOnce(rows).mockResolvedValueOnce([...rows].reverse());
+    const first = await runToolContract(imfListDatabases, { limit: 2 });
+    const second = await runToolContract(imfListDatabases, { limit: 3, offset: 2 });
+    const pages = [first.structuredContent, second.structuredContent].map((response) =>
+      imfListDatabases.output.parse(response),
+    );
+    expect(
+      pages.flatMap((page) => page.dataflows.map((df) => [df.id, df.agency_id, df.version])),
+    ).toEqual([
+      ['BOP', 'IMF.STA', '1.0.0'],
+      ['CPI', 'IMF.RES', '2.0.0'],
+      ['CPI', 'IMF.STA', '1.0.0'],
+      ['CPI', 'IMF.STA', '2.0.0'],
+      ['WEO', 'IMF.RES', '9.0.0'],
+    ]);
   });
 
   it('filters by name substring (case-insensitive)', async () => {
@@ -557,7 +580,7 @@ describe('imfListDatabases', () => {
   it('#54 keeps every match a phrase already had', async () => {
     const { ids } = await idsFor('Regional Economic Outlook');
 
-    expect(ids).toEqual(['AFRREO', 'MCDREO', 'WHDREO', 'APDREO']);
+    expect(ids).toEqual(['AFRREO', 'APDREO', 'MCDREO', 'WHDREO']);
   });
 
   it('#54 keeps the matches a filter with no whitespace or comma already had', async () => {
@@ -568,10 +591,10 @@ describe('imfListDatabases', () => {
 
   it.each([
     // MCDREO is an outlook that never mentions WEO, so it stays out.
-    ['WEO outlook', ['AFRREO', 'WHDREO', 'APDREO', 'WEO']],
+    ['WEO outlook', ['AFRREO', 'APDREO', 'WEO', 'WHDREO']],
     // QGDP_WCA is quarterly and ANEA is NEA, but only QNEA is both.
     ['QNEA quarterly', ['QNEA']],
-    ['outlook, WEO', ['AFRREO', 'WHDREO', 'APDREO', 'WEO']],
+    ['outlook, WEO', ['AFRREO', 'APDREO', 'WEO', 'WHDREO']],
   ])(
     '#54 keeps a dataflow when every word of %s appears in its ID, name, or description',
     async (filter, expected) => {

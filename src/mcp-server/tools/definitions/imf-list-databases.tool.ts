@@ -53,7 +53,7 @@ export const imfListDatabases = tool('imf_list_databases', {
     'Entry point for every query: imf_get_database and imf_query_dataset both require a dataflow id obtained here. ' +
     'Vintage (historical snapshot) dataflows such as WEO_2025_OCT_VINTAGE are excluded by default; set include_vintages=true to include them. ' +
     'Results are paged — 50 per call by default and at most 200, adjustable with limit and offset — and total_count ' +
-    'reports how many dataflows matched. Descriptions are shortened here; imf_get_database returns ' +
+    'reports how many dataflows matched. Pages sort by ID, agency, and version. Descriptions are shortened here; imf_get_database returns ' +
     'the full text for a single dataflow.',
   annotations: {
     readOnlyHint: true,
@@ -156,7 +156,13 @@ export const imfListDatabases = tool('imf_list_databases', {
 
   async handler(input, ctx) {
     const svc = getImfSdmxService();
-    let dataflows = await svc.fetchDataflows(ctx);
+    /** Keep the cached catalog order for dataflow variant resolution. */
+    let dataflows = (await svc.fetchDataflows(ctx)).toSorted(
+      (a, b) =>
+        a.id.localeCompare(b.id, 'en') ||
+        a.agencyId.localeCompare(b.agencyId, 'en') ||
+        a.version.localeCompare(b.version, 'en'),
+    );
 
     // Filter vintages
     if (!input.include_vintages) {
