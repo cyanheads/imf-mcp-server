@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-10
+
+IMF queries return complete selections with dimension code labels. Browse codelist hierarchies and use WEO edition and actuals metadata to interpret projections.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-12 · ⚠️ Breaking
 
 Staged imf_query_dataset results carry a count-bounded preview, so a wide key like WEO *.*.A stages instead of failing; mixed-frequency results sort by the dates their periods span; availability end dates are inclusive; canvas errors are declared. imf_dataframe_query now refuses SQL that names a DuckDB metadata view as an alias.
