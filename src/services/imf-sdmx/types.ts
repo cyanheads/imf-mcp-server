@@ -3,6 +3,8 @@
  * @module services/imf-sdmx/types
  */
 
+import type { WeoGroupAttribute, WeoSeriesAttributes } from './weo-attributes.js';
+
 /** A single dataflow entry from the IMF SDMX structure/dataflow endpoint. */
 export interface Dataflow {
   agencyId: string;
@@ -33,11 +35,21 @@ export interface DataflowMiss {
 export interface CodelistEntry {
   id: string;
   name: string;
+  /** The display name is a code fallback because the IMF supplied no English name. */
+  nameIsFallback?: true;
+}
+
+/** Exact identity of a maintainable structure artefact. */
+export interface ArtefactRef {
+  agencyId: string;
+  id: string;
+  version: string;
 }
 
 /** A single dimension in a dataflow's data structure definition. */
 export interface Dimension {
   codelist: CodelistEntry[];
+  codelistRef?: ArtefactRef;
   id: string;
   name: string;
   position: number;
@@ -86,10 +98,10 @@ export interface Observation {
  * bring back. `reference_period` is read from the series row alone and is
  * deliberately not one of them.
  */
-export type GroupedSeriesAttribute = 'decimals' | 'scale' | 'unit';
+export type GroupedSeriesAttribute = 'decimals' | 'scale' | 'unit' | WeoGroupAttribute;
 
 /** Attributes carried per-series (unit, scale, decimals, reference period). */
-export interface SeriesAttributes {
+export interface SeriesAttributes extends Partial<WeoSeriesAttributes> {
   decimals: number | null;
   /**
    * Reference (base) period of an index series, exactly as published — free
@@ -112,6 +124,8 @@ export interface DataQueryResult {
   endPeriod?: string;
   key: string;
   observations: Observation[];
+  /** IMF publication date for a WEO edition, or null when its payload omits it. */
+  publicationDate?: string | null;
   /**
    * Attributes of the FIRST series decoded. A `+` or `*` key resolves to several
    * series whose unit/scale/decimals differ (WEO's NGDPD is scale 9, NGDP_RPCH
@@ -154,6 +168,9 @@ export interface UnresolvedGroupAttributes {
 export interface SdmxDataResponse {
   data?: {
     dataSets?: Array<{
+      /** Index of this dataset's structure and its dataset-level attribute cells. */
+      structure?: number;
+      attributes?: unknown[];
       /**
        * Values for the attributes in `SdmxStructure.attributes.dimensionGroup`,
        * keyed by a partial dimension key: one colon-separated slot per dimension
@@ -167,9 +184,10 @@ export interface SdmxDataResponse {
        *
        * Each entry is positional against the `dimensionGroup` definition list,
        * exactly as `SdmxSeries.attributes` is against `series` — and, as there, a
-       * coded cell arrives as a JSON number and an uncoded one as a string.
+       * coded cell arrives as a JSON number. Literal cells can be lists of strings
+       * or localized objects as well as scalar text.
        */
-      dimensionGroupAttributes?: Record<string, Array<string | number | null>>;
+      dimensionGroupAttributes?: Record<string, unknown[]>;
       series?: Record<string, SdmxSeries>;
     }>;
     structures?: Array<SdmxStructure>;
@@ -188,6 +206,7 @@ export interface SdmxSeries {
 
 export interface SdmxStructure {
   attributes?: {
+    dataSet?: SdmxAttributeDef[];
     series?: Array<SdmxAttributeDef>;
     /**
      * Attributes whose DSD relationship names a proper subset of the series-key

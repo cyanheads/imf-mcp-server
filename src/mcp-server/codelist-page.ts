@@ -22,7 +22,7 @@ export const MAX_CODELIST_PAGE_LIMIT = 200;
 export const CODELIST_PAGE_LIMIT_CEILING = 50_000;
 
 export interface CodelistPage {
-  codelist: CodelistEntry[];
+  codelist: Pick<CodelistEntry, 'id' | 'name'>[];
   codelist_truncated: boolean;
   matched_count: number;
   next_offset?: number;
@@ -58,11 +58,20 @@ export function projectCodelist(
   entries: readonly CodelistEntry[],
   options: { filter?: string; limit?: number; offset?: number } = {},
 ): CodelistPage {
+  const page = projectCodeRows(entries, options);
+  return { ...page, codelist: page.codelist.map(({ id, name }) => ({ id, name })) };
+}
+
+/** Apply dimension filter and page controls to code rows, preserving additional fields. */
+export function projectCodeRows<Entry extends { id: string; name: string | null }>(
+  entries: readonly Entry[],
+  options: { filter?: string; limit?: number; offset?: number },
+) {
   const offset = options.offset ?? 0;
   const limit = options.limit ?? CODELIST_PREVIEW_LIMIT;
   const matchesFilter = options.filter ? createFilterMatcher(options.filter) : undefined;
   const matches = matchesFilter
-    ? entries.filter((entry) => matchesFilter([entry.id, entry.name]))
+    ? entries.filter((entry) => matchesFilter([entry.id, entry.name ?? undefined]))
     : [...entries];
   const codelist = matches.slice(offset, offset + limit);
   const nextOffset = offset + codelist.length;

@@ -21,7 +21,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureMcpError, contractError, recoveryHint } from '../helpers/errors.js';
-import { rowCells, unescapeMarkdown } from '../helpers/markdown-table.js';
+import { fencedCodeBlock, rowCells, unescapeMarkdown } from '../helpers/markdown-table.js';
 
 vi.mock('@/services/imf-sdmx/imf-sdmx-service.js', () => ({
   getImfSdmxService: vi.fn(),
@@ -112,28 +112,6 @@ const TWO_SERIES_RESULT = {
     'USA.NGDP_RPCH.A': NGDP_RPCH_ATTRS,
   },
 };
-
-/**
- * 800 annual series sharing two periods, in result order: one period's rows do
- * not fit the response budget beside the series inventory, so an over-budget
- * result not staged is cut inside 2020 and every row it returns overlaps 2020.
- */
-const SHARED_PERIOD_RESULT = (() => {
-  const series = Array.from({ length: 800 }, (_, i) => `C${String(i).padStart(4, '0')}.NGDPD.A`);
-  return {
-    ...MOCK_QUERY_RESULT,
-    key: '*.NGDPD.A',
-    observations: ['2020', '2021'].flatMap((time_period, p) =>
-      series.map((series_key, s) => ({
-        series_key,
-        time_period,
-        value: s + p / 10 + 0.123456,
-        status: null,
-      })),
-    ),
-    seriesAttributesByKey: {},
-  };
-})();
 
 /**
  * The controlled error ImfSdmxService throws when the dataflow catalog fetch fails
@@ -363,7 +341,7 @@ describe('imfQueryDataset', () => {
     expect(result.table_name).toMatch(/^imf_[0-9a-f]{8}$/);
     expect(result.observation_count).toBe(observations.length);
     expect(result.observations.length).toBeLessThan(observations.length);
-    expect(registerTable).toHaveBeenCalledOnce();
+    expect(registerTable).toHaveBeenCalledTimes(2);
     expect(result.source).toBe(
       'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     );
@@ -401,7 +379,7 @@ describe('imfQueryDataset', () => {
     const structured = result.structuredContent as Record<string, unknown>;
 
     expect(acquire).toHaveBeenCalledWith(undefined, expect.anything());
-    expect(registerTable).toHaveBeenCalledOnce();
+    expect(registerTable).toHaveBeenCalledTimes(2);
     expect(structured).toMatchObject({
       staged: true,
       truncated: false,
@@ -549,7 +527,7 @@ describe('imfQueryDataset', () => {
   const envelopeChars = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     JSON.stringify({ structuredContent: result.structuredContent, content: result.content }).length;
 
-  interface TruncatedInline {
+  interface InlineResult {
     notice?: string;
     observation_count: number;
     observations: Array<{ series_key: string; time_period: string }>;
@@ -559,17 +537,7 @@ describe('imfQueryDataset', () => {
     truncated: boolean;
   }
 
-  /** The guidance a canvas-off truncation carries, checked the same way in either channel. */
-  const expectInlineGuidance = (channel: string) => {
-    expect(channel).toContain('start_period');
-    expect(channel).toContain('end_period');
-    expect(channel).toContain('last_n_observations');
-    expect(channel).toContain('CANVAS_PROVIDER_TYPE=duckdb');
-    // Those tools are not registered without a canvas, so nothing may point at them.
-    expect(channel).not.toContain('imf_dataframe');
-  };
-
-  it('#50 returns a time-ascending prefix across series when an over-budget result has no canvas', async () => {
+  it('#77 returns all time-ordered observations across series without a canvas', async () => {
     const series = ['USA.NGDP_RPCH.A', 'GBR.NGDP_RPCH.A', 'DEU.NGDP_RPCH.A'];
     // Interleaved in time order, as the service returns them, then one label the
     // range filter cannot read, so the period notice rides the measured envelope.
@@ -595,39 +563,27 @@ describe('imfQueryDataset', () => {
       key: 'USA+GBR+DEU.NGDP_RPCH.A',
       end_period: '2100',
     });
-    const structured = result.structuredContent as TruncatedInline;
+    const structured = result.structuredContent as InlineResult;
     const text = (result.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
     const shown = structured.observations;
 
-    expect(envelopeChars(result)).toBeLessThanOrEqual(100_000);
-    // The largest prefix that fits, not an arbitrary short one.
-    expect(envelopeChars(result)).toBeGreaterThan(99_000);
     expect(structured).toMatchObject({
       staged: false,
-      truncated: true,
+      truncated: false,
       observation_count: observations.length,
     });
     expect(structured).not.toHaveProperty('canvas_id');
     expect(structured).not.toHaveProperty('table_name');
-    expect(shown.length).toBeGreaterThan(0);
-    expect(shown).toEqual(observations.slice(0, shown.length));
-    // The prefix is cut by time, not by series: every series reaches it.
-    expect(new Set(shown.map((obs) => obs.series_key))).toEqual(new Set(series));
+    expect(structured).not.toHaveProperty('retrieval_guidance');
+    expect(shown).toEqual(observations);
     expect(structured.series_metadata?.map((entry) => entry.series_key)).toEqual(series);
-
-    const last = shown.at(-1)!.time_period;
-    for (const channel of [structured.retrieval_guidance, text]) {
-      expect(channel).toContain(`time_period ${last}`);
-      expect(channel).toContain(`${shown.length} of ${observations.length}`);
-      expectInlineGuidance(channel);
-    }
-    expect(text).toContain(structured.retrieval_guidance);
-    expect(text).toContain('**Staged:** false | **Truncated:** true');
+    expect(text).toContain('**Staged:** false | **Truncated:** false');
+    expect(text).toContain('2000-W07');
     expect(structured.notice).toContain('2000-W07');
     expect(text).toContain(structured.notice);
   });
 
-  it('#63 composes the dropped-member and period-label notices into one notice inside the budget', async () => {
+  it('#63 composes the dropped-member and period-label notices into one notice', async () => {
     const series = ['USA.NGDP_RPCH.A', 'GBR.NGDP_RPCH.A', 'DEU.NGDP_RPCH.A'];
     const observations = Array.from({ length: 1_800 }, (_, period) =>
       series.map((series_key, s) => ({
@@ -650,81 +606,23 @@ describe('imfQueryDataset', () => {
       key: 'USA++GBR+DEU+.NGDP_RPCH+NGDP_RPCH.A+',
       end_period: '2100',
     });
-    const structured = result.structuredContent as TruncatedInline & { key: string };
+    const structured = result.structuredContent as InlineResult & { key: string };
     const text = (result.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
 
     expect(mockSvc.fetchData.mock.calls.map((call) => call[3])).toEqual([
       'USA+GBR+DEU.NGDP_RPCH.A',
     ]);
     expect(structured.key).toBe('USA+GBR+DEU.NGDP_RPCH.A');
-    expect(structured.truncated).toBe(true);
+    expect(structured.truncated).toBe(false);
     // Both texts in the one notice slot, on both channels.
     expect(structured.notice).toContain('2000-W07');
     expect(structured.notice).toContain('position 1 (COUNTRY)');
     expect(structured.notice).toContain('position 2 (INDICATOR)');
     expect(structured.notice).toContain('position 3 (FREQUENCY)');
     expect(text).toContain(structured.notice);
-    // The composed notice is measured with the rest of the envelope.
-    expect(envelopeChars(result)).toBeLessThanOrEqual(100_000);
-    expect(envelopeChars(result)).toBeGreaterThan(99_000);
   });
 
-  it('#50 cuts one long series the same way, with no per-series list to carry', async () => {
-    const observations = Array.from({ length: 1_500 }, (_, index) => ({
-      series_key: 'USA.NGDP_RPCH.A',
-      time_period: `PERIOD_WITH_A_LONG_LABEL_${String(index).padStart(4, '0')}`,
-      value: index + 0.123456,
-      status: null,
-    }));
-    mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, observations });
-
-    const result = await runToolContract(imfQueryDataset, {
-      dataflow_id: 'WEO',
-      key: 'USA.NGDP_RPCH.A',
-    });
-    const structured = result.structuredContent as TruncatedInline;
-    const shown = structured.observations;
-
-    expect(envelopeChars(result)).toBeLessThanOrEqual(100_000);
-    expect(structured).toMatchObject({ staged: false, truncated: true, observation_count: 1_500 });
-    expect(structured).not.toHaveProperty('series_metadata');
-    expect(shown).toEqual(observations.slice(0, shown.length));
-    expect(shown.length).toBeLessThan(1_500);
-    expect(structured.retrieval_guidance).toContain(`time_period ${shown.at(-1)!.time_period}`);
-  });
-
-  it('#50 returns no observations, still guided, when not even the first one fits without a canvas', async () => {
-    // One observation larger than the whole budget: the prefix that fits is empty.
-    mockSvc.fetchData.mockResolvedValue({
-      ...MOCK_QUERY_RESULT,
-      observations: [
-        {
-          series_key: 'USA.NGDP_RPCH.A',
-          time_period: '2020',
-          value: null,
-          status: 'X'.repeat(60_000),
-        },
-        ...MOCK_OBSERVATIONS.slice(1),
-      ],
-    });
-
-    const result = await runToolContract(imfQueryDataset, {
-      dataflow_id: 'WEO',
-      key: 'USA.NGDP_RPCH.A',
-    });
-    const structured = result.structuredContent as TruncatedInline;
-    const text = (result.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
-
-    expect(result.isError).toBeFalsy();
-    expect(envelopeChars(result)).toBeLessThanOrEqual(100_000);
-    expect(structured).toMatchObject({ staged: false, truncated: true, observation_count: 3 });
-    expect(structured.observations).toEqual([]);
-    expect(structured.retrieval_guidance).not.toContain('time_period ');
-    expectInlineGuidance(structured.retrieval_guidance);
-    expect(text).toContain(structured.retrieval_guidance);
-  });
-
-  it('#50 raises response_too_large without naming a staged handle when metadata alone overflows and there is no canvas', async () => {
+  it('#77 delivers every series when its inventory exceeds the old budget without a canvas', async () => {
     const series = Array.from(
       { length: 1_200 },
       (_, index) => `C${String(index).padStart(4, '0')}.${'LONG_INDICATOR_'.repeat(8)}.A`,
@@ -741,25 +639,82 @@ describe('imfQueryDataset', () => {
     });
 
     const result = await runToolContract(imfQueryDataset, { dataflow_id: 'WEO', key: '*.NGDPD.A' });
-    const error = contractError(result);
-    const hint = (error.data?.recovery as { hint: string } | undefined)?.hint ?? '';
-    const text = (result.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
-
-    expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
-    expect(error.data).toMatchObject({
-      reason: 'response_too_large',
-      seriesCount: 1_200,
-      budgetChars: 100_000,
-    });
-    expect(hint).toContain('Narrow the dimension key');
-    for (const wording of [hint, error.message, text]) {
-      expect(wording).not.toMatch(/staged|handle|canvas/i);
-    }
+    const structured = result.structuredContent as InlineResult;
+    expect(structured).toMatchObject({ staged: false, truncated: false, observation_count: 1_200 });
+    expect(structured.series_metadata?.map((entry) => entry.series_key)).toEqual(series);
+    expect([...cellsByKey(textOf(result)).keys()]).toEqual(series);
+    expect(structured).not.toHaveProperty('retrieval_guidance');
+    expect(imfQueryDataset.errors?.map(({ reason }) => reason)).not.toContain('response_too_large');
   });
 
-  it('declares response_too_large at warning severity, since a too-broad key is the caller’s to narrow', () => {
-    const entry = imfQueryDataset.errors?.find((e) => e.reason === 'response_too_large');
-    expect(entry?.severity).toBe('warning');
+  it('#77 preserves a 120,000-character observation value on both surfaces', async () => {
+    const status = 'X'.repeat(120_000);
+    mockSvc.fetchData.mockResolvedValue({
+      ...MOCK_QUERY_RESULT,
+      observations: [{ ...MOCK_OBSERVATIONS[0], status }],
+    });
+    const result = await runToolContract(imfQueryDataset, {
+      dataflow_id: 'WEO',
+      key: 'USA.NGDP_RPCH.A',
+    });
+    expect(result.structuredContent).toMatchObject({
+      observations: [{ status }],
+      observation_count: 1,
+      staged: false,
+      truncated: false,
+    });
+    expect(textOf(result)).toContain(status);
+  });
+
+  it('#80 labels only selected series and preserves unknown and reused codes by dimension', async () => {
+    mockSvc.fetchDataflowStructure.mockResolvedValue({
+      ...MOCK_STRUCTURE,
+      dimensions: [
+        {
+          ...MOCK_STRUCTURE.dimensions[0],
+          codelist: [
+            { id: 'USA', name: 'United States' },
+            { id: 'GBR', name: 'United Kingdom' },
+          ],
+        },
+        {
+          ...MOCK_STRUCTURE.dimensions[1],
+          codelist: [
+            { id: 'USA', name: 'Separate indicator' },
+            { id: 'ND', name: 'ND', nameIsFallback: true },
+          ],
+        },
+        MOCK_STRUCTURE.dimensions[2],
+      ],
+    });
+    mockSvc.fetchData.mockResolvedValue({
+      ...MOCK_QUERY_RESULT,
+      observations: [
+        { ...MOCK_OBSERVATIONS[0], series_key: 'GBR.USA.A', time_period: '2014' },
+        { ...MOCK_OBSERVATIONS[1], series_key: 'USA.USA.A' },
+        { ...MOCK_OBSERVATIONS[2], series_key: 'USA.ND.A' },
+      ],
+    });
+    const response = await runToolContract(imfQueryDataset, {
+      dataflow_id: 'WEO',
+      key: '*.*.A',
+      start_period: '2020',
+    });
+    expect(response.structuredContent).toMatchObject({
+      code_labels: [
+        { dimension: 'COUNTRY', code: 'USA', name: 'United States' },
+        { dimension: 'INDICATOR', code: 'USA', name: 'Separate indicator' },
+        { dimension: 'INDICATOR', code: 'ND', name: null },
+        { dimension: 'FREQUENCY', code: 'A', name: null },
+      ],
+    });
+    const text = textOf(response);
+    expect(text).toContain('| COUNTRY | USA | United States |');
+    expect(text).toContain('| INDICATOR | USA | Separate indicator |');
+    expect(text).toContain('| INDICATOR | ND | — |');
+    expect(text).not.toContain('United Kingdom');
+    expect(mockSvc.fetchDataflowStructure).toHaveBeenCalledOnce();
+    expect(mockSvc.fetchData).toHaveBeenCalledOnce();
   });
 
   it('formats inline observations as markdown table', () => {
@@ -773,7 +728,7 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const blocks = imfQueryDataset.format!(output);
+    const blocks = imfQueryDataset.format!({ ...output, code_labels: [] });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('WEO');
     expect(text).toContain('USA.NGDP_RPCH.A');
@@ -796,14 +751,16 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const lines = (imfQueryDataset.format!(output)[0] as { text: string }).text.split('\n');
+    const lines = (
+      imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }
+    ).text.split('\n');
 
     expect(lines).toContain('| USA.NGDP_RPCH.A | 2020 | 3.5 | — |');
     expect(lines).toContain('| USA.NGDP_RPCH.A | 2021 | 5.1 | E |');
   });
 
   it('escapes a status that would split, restyle, or break its table row', () => {
-    const statuses = ['a|b', '`', '/temporarily removed 148118', 'end\\|', 'first line\nsecond'];
+    const statuses = ['a|b', '`', '/temporarily removed 148118', 'end\\|'];
     const output = {
       dataflow_id: 'FAS',
       key: 'USA.X.A',
@@ -819,7 +776,9 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, FAS, https://data.imf.org/',
     };
-    const rows = (imfQueryDataset.format!(output)[0] as { text: string }).text
+    const rows = (
+      imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }
+    ).text
       .split('\n')
       .filter((line) => line.startsWith('| USA.X.A |'));
 
@@ -833,6 +792,21 @@ describe('imfQueryDataset', () => {
       // Stripping the escapes gives back the status as published, line breaks aside.
       expect.soft(cells[3]?.replace(/\\(.)/g, '$1')).toBe(statuses[i]!.replace(/\n/g, ' '));
     });
+  });
+
+  it('preserves literal line breaks that do not fit a Markdown table cell', async () => {
+    const status = 'first line\nsecond line';
+    mockSvc.fetchData.mockResolvedValue({
+      ...MOCK_QUERY_RESULT,
+      observations: [{ ...MOCK_OBSERVATIONS[0], status }],
+    });
+    const result = await runToolContract(imfQueryDataset, {
+      dataflow_id: 'WEO',
+      key: 'USA.NGDP_RPCH.A',
+    });
+    const { lines, closed } = fencedCodeBlock(textOf(result));
+    expect(closed).toBe(true);
+    expect(JSON.parse(lines.join('\n'))).toEqual(result.structuredContent);
   });
 
   it('keeps a | in any upstream-sourced cell inside that cell, in both tables', () => {
@@ -853,7 +827,9 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, FAS, https://data.imf.org/',
     };
-    const rows = (imfQueryDataset.format!(output)[0] as { text: string }).text
+    const rows = (
+      imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }
+    ).text
       .split('\n')
       .filter(
         (line) =>
@@ -898,7 +874,9 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const cells = seriesLineCells((imfQueryDataset.format!(output)[0] as { text: string }).text);
+    const cells = seriesLineCells(
+      (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }).text,
+    );
 
     // A reader must never meet a lone "0" standing in for the absent scale.
     expect(cells).not.toContain('0');
@@ -917,7 +895,9 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const cells = seriesLineCells((imfQueryDataset.format!(output)[0] as { text: string }).text);
+    const cells = seriesLineCells(
+      (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }).text,
+    );
 
     // Gating the whole line on a meaningful scale is what dropped decimals.
     expect(cells).toContain('0 decimals');
@@ -934,7 +914,9 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const cells = seriesLineCells((imfQueryDataset.format!(output)[0] as { text: string }).text);
+    const cells = seriesLineCells(
+      (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string }).text,
+    );
 
     expect(cells).toContain('Percent');
     expect(cells).toContain('2 decimals');
@@ -952,7 +934,8 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const text = (imfQueryDataset.format!(output)[0] as { text: string }).text;
+    const text = (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string })
+      .text;
     const cells = seriesLineCells(text);
 
     expect(cells).toEqual(['US Dollar', 'published in units of 10^9', '3 decimals']);
@@ -980,7 +963,8 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, Balance of Payments, https://data.imf.org/',
     };
-    const text = (imfQueryDataset.format!(output)[0] as { text: string }).text;
+    const text = (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string })
+      .text;
 
     expect(text.split('\n')).toContain('**Series:** published in units of 10^6');
   });
@@ -1021,7 +1005,8 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const text = (imfQueryDataset.format!(output)[0] as { text: string }).text;
+    const text = (imfQueryDataset.format!({ ...output, code_labels: [] })[0] as { text: string })
+      .text;
 
     expect(text).not.toContain('**Series:**');
   });
@@ -1041,7 +1026,7 @@ describe('imfQueryDataset', () => {
         'Call imf_dataframe_describe first, then imf_dataframe_query against the staged table.',
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const blocks = imfQueryDataset.format!(output);
+    const blocks = imfQueryDataset.format!({ ...output, code_labels: [] });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('canvas-abc');
     expect(text).toContain('spilled_abc123');
@@ -1187,7 +1172,7 @@ describe('imfQueryDataset', () => {
     let staged: Array<Record<string, unknown>> = [];
     const registerTable = vi.fn(
       async (_tableName: string, rows: Array<Record<string, unknown>>) => {
-        staged = rows;
+        if (!_tableName.endsWith('_codes')) staged = rows;
         return { tableName: 'imf_status', rowCount: rows.length, columns: [] };
       },
     );
@@ -1496,7 +1481,7 @@ describe('imfQueryDataset', () => {
       truncated: false,
       source: 'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
     };
-    const blocks = imfQueryDataset.format!(output);
+    const blocks = imfQueryDataset.format!({ ...output, code_labels: [] });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('2020');
     expect(text).toContain('2022');
@@ -1510,6 +1495,7 @@ describe('imfQueryDataset', () => {
   const periodLine = (bounds: { start_period?: string; end_period?: string }) =>
     (
       imfQueryDataset.format!({
+        code_labels: [],
         dataflow_id: 'WEO',
         key: 'USA.NGDP_RPCH.A',
         ...bounds,
@@ -2305,7 +2291,7 @@ describe('imfQueryDataset', () => {
     let staged: Array<Record<string, unknown>> = [];
     const registerTable = vi.fn(
       async (_tableName: string, rows: Array<Record<string, unknown>>) => {
-        staged = rows;
+        if (!_tableName.endsWith('_codes')) staged = rows;
         return { tableName: 'imf_multi', rowCount: rows.length, columns: [] };
       },
     );
@@ -2744,10 +2730,44 @@ describe('imfQueryDataset', () => {
       mockSvc.fetchDataflowStructure.mockResolvedValue(WEO_CODED_STRUCTURE);
     });
 
+    it('sends an existing position list to the data endpoint as one key', async () => {
+      await query('USA+GBR.NGDP_RPCH.A');
+      expect(fetchedKeys()).toEqual(['USA+GBR.NGDP_RPCH.A']);
+    });
+
+    it('queries whole series keys as one exact grid and names the canonical key on both surfaces', async () => {
+      const response = await query(
+        'usa.NGDP_RPCH.A+GBR.NGDP_D.A+GBR.NGDP_RPCH.A+USA.NGDP_D.A+USA.NGDP_D.A',
+      );
+      const folded = 'USA+GBR.NGDP_RPCH+NGDP_D.A';
+      expect(fetchedKeys()).toEqual([folded]);
+      expect(response.structuredContent).toMatchObject({
+        key: folded,
+        notice: expect.stringContaining(folded),
+      });
+      expect(unescapeMarkdown(contentText(response))).toContain(folded);
+    });
+
+    it('folds whole keys differing at one position', async () => {
+      await query('USA.NGDP_RPCH.A+USA.NGDP_D.A');
+      expect(fetchedKeys()).toEqual(['USA.NGDP_RPCH+NGDP_D.A']);
+    });
+
+    it('rejects an incomplete grid without querying the additional combinations', async () => {
+      const response = await query('USA.NGDP_RPCH.A+GBR.NGDP_D.A');
+      const error = contractError(response);
+      expect(error.data?.reason).toBe('key_dimension_mismatch');
+      expect(error.message).toContain('2 additional');
+      expect(error.data?.recovery).toEqual({ hint: expect.stringContaining('separate') });
+      expect(unescapeMarkdown(contentText(response))).toContain('2 additional');
+      expect(fetchedKeys()).toEqual([]);
+    });
+
     it('rejects an ISO-2 country as invalid_key_code suggesting its ISO-3 code, with no data request', async () => {
       for (const [iso2, iso3] of [
         ['US', 'USA'],
         ['GB', 'GBR'],
+        ['UK', 'GBR'],
         ['DE', 'DEU'],
       ] as const) {
         const response = await query(`${iso2}.NGDP_RPCH.A`);
@@ -3798,7 +3818,7 @@ describe('imfQueryDataset', () => {
         acquire: vi.fn().mockResolvedValue({
           canvasId: 'canvas-last-n',
           registerTable: vi.fn(async (_name: string, rows: Array<Record<string, unknown>>) => {
-            staged = rows;
+            if (!_name.endsWith('_codes')) staged = rows;
             return { tableName: 'imf_last_n', rowCount: rows.length, columns: [] };
           }),
         }),
@@ -3901,7 +3921,7 @@ describe('imfQueryDataset', () => {
       let staged: Array<Record<string, unknown>> = [];
       const registerTable = vi.fn(
         async (_tableName: string, rows: Array<Record<string, unknown>>) => {
-          staged = rows;
+          if (!_tableName.endsWith('_codes')) staged = rows;
           return { tableName: 'imf_last_n', rowCount: rows.length, columns: [] };
         },
       );
@@ -3944,7 +3964,7 @@ describe('imfQueryDataset', () => {
       let staged: Array<Record<string, unknown>> = [];
       const registerTable = vi.fn(
         async (_tableName: string, rows: Array<Record<string, unknown>>) => {
-          staged = rows;
+          if (!_tableName.endsWith('_codes')) staged = rows;
           return { tableName: 'imf_last_n', rowCount: rows.length, columns: [] };
         },
       );
@@ -4435,30 +4455,23 @@ describe('imfQueryDataset', () => {
       });
     });
 
-    it('lists only series absent from the full result on a canvas-off cut, never one the cut removed', async () => {
-      // USA spans the whole long history; GBR appears only at its end, so the
-      // budget-cut prefix leaves GBR out while GBR is still in the result.
+    it('lists only genuinely missing series in a wide inline result', async () => {
+      // GBR appears after USA's long history; ASM has no observations.
       const usa = Array.from({ length: 3_000 }, (_, period) =>
         obs('USA.NGDP_RPCH.A', `${1000 + period}`, period + 0.123456),
       );
       serveRows([...usa, obs('GBR.NGDP_RPCH.A', '3999')]);
 
-      const { structured, text, response } = await call({ key: 'USA+GBR+ASM.NGDP_RPCH.A' });
+      const { structured, text } = await call({ key: 'USA+GBR+ASM.NGDP_RPCH.A' });
 
-      expect(structured.truncated).toBe(true);
+      expect(structured.truncated).toBe(false);
       expect(structured.staged).toBe(false);
-      expect(structured.observations.some((row) => row.series_key === 'GBR.NGDP_RPCH.A')).toBe(
-        false,
-      );
+      expect(structured.observations.at(-1)?.series_key).toBe('GBR.NGDP_RPCH.A');
       expect(structured.missing_series).toEqual([
         { series_key: 'ASM.NGDP_RPCH.A', reason: 'no_data' },
       ]);
       expect(structured.missing_series_count).toBe(1);
       expect(text.split('\n')).toContain('| ASM.NGDP_RPCH.A | no_data | — |');
-      expect(
-        JSON.stringify({ structuredContent: response.structuredContent, content: response.content })
-          .length,
-      ).toBeLessThanOrEqual(100_000);
     });
 
     it('carries the fields on a staged result, in both channels', async () => {
@@ -4479,11 +4492,12 @@ describe('imfQueryDataset', () => {
       ]);
       expect(structured.missing_series_count).toBe(1);
       expect(text.split('\n')).toContain('| ASM.NGDP_RPCH.A | no_data | — |');
-      expect(registerTable).toHaveBeenCalledOnce();
+      expect(registerTable).toHaveBeenCalledTimes(2);
     });
 
     it('renders both fields in format(), with the span of an in-range miss', () => {
       const [block] = imfQueryDataset.format!({
+        code_labels: [],
         dataflow_id: 'WEO',
         key: 'USA+VEN+ASM.PCPI.M',
         observations: [],
@@ -4617,7 +4631,7 @@ describe('imfQueryDataset', () => {
       expect(text).toContain(structured.unresolved_attributes!.guidance);
     });
 
-    it('carries the disclosure on a canvas-off truncated result, in both channels, inside the budget', async () => {
+    it('carries the disclosure on a wide inline result in both channels', async () => {
       const observations = Array.from({ length: 3_000 }, (_, period) => ({
         series_key: period % 2 === 0 ? 'USA.NGDPD.A' : 'USA.NGDP_RPCH.A',
         time_period: `${1000 + Math.floor(period / 2)}`,
@@ -4635,13 +4649,9 @@ describe('imfQueryDataset', () => {
         .map((b) => b.text ?? '')
         .join('\n');
 
-      expect(structured).toMatchObject({ staged: false, truncated: true });
+      expect(structured).toMatchObject({ staged: false, truncated: false });
       expect(structured.unresolved_attributes?.series_count).toBe(2);
       expect(text).toContain(structured.unresolved_attributes!.guidance);
-      expect(
-        JSON.stringify({ structuredContent: response.structuredContent, content: response.content })
-          .length,
-      ).toBeLessThanOrEqual(100_000);
     });
   });
 
@@ -4773,7 +4783,7 @@ describe('imfQueryDataset', () => {
       expect(attributeTable(text)?.columns).toEqual(['Unit', 'Scale', 'Decimals', 'Series']);
     });
 
-    it('renders every one of 420 series with all observations inline and inside the budget', async () => {
+    it('renders every one of 420 series with all observations inline', async () => {
       const countries = Array.from({ length: 210 }, (_, i) => `C${String(i).padStart(2, '0')}`);
       serveSeries(weoEntries(countries));
 
@@ -4792,11 +4802,11 @@ describe('imfQueryDataset', () => {
       expect(structured.truncated).toBe(false);
       expect(structured.observations).toHaveLength(420);
       expect(cellsByKey(textOf(response)).size).toBe(420);
-      expect(envelopeChars(response)).toBeLessThanOrEqual(100_000);
     });
 
     it('renders a null fact as — in its row rather than dropping it', () => {
       const [block] = imfQueryDataset.format!({
+        code_labels: [],
         dataflow_id: 'WEO',
         key: 'USA.NGDPD+NGDP_RPCH.A',
         observations: [],
@@ -4822,6 +4832,7 @@ describe('imfQueryDataset', () => {
     it('sets the observation-count line apart from the attribute table it follows', () => {
       const text = (
         imfQueryDataset.format!({
+          code_labels: [],
           dataflow_id: 'WEO',
           key: 'USA.NGDPD+NGDP_RPCH.A',
           observations: [],
@@ -4859,34 +4870,6 @@ describe('imfQueryDataset', () => {
         decimals: i % 5,
       }));
 
-    it('falls back to the first 20 entries when every entry would overflow, naming the narrower-key path', async () => {
-      const entries = overflowingEntries(1_250);
-      serveSeries(entries);
-
-      const response = await runToolContract(imfQueryDataset, {
-        dataflow_id: 'WEO',
-        key: '*.NGDPD.A',
-        last_n_observations: 1,
-      });
-      const structured = response.structuredContent as {
-        series_metadata: AttributeEntry[];
-        truncated: boolean;
-      };
-      const text = textOf(response);
-      const table = attributeTable(text);
-
-      expect(structured.series_metadata).toHaveLength(1_250);
-      expect(envelopeChars(response)).toBeLessThanOrEqual(100_000);
-      expect(cellsByKey(text).size).toBe(20);
-      expect(new Set(cellsByKey(text).keys())).toEqual(
-        new Set(entries.slice(0, 20).map((entry) => entry.series_key)),
-      );
-      expect(table?.heading).toContain('20 of 1250 series shown');
-      expect(table?.heading).toContain('query fewer series per call');
-      expect(table?.heading).not.toContain('structuredContent');
-      expect(table?.heading).not.toContain('imf_dataframe');
-    });
-
     it('names imf_dataframe_query and the staged table in a staged fallback', async () => {
       serveSeries(overflowingEntries(1_250));
       const registerTable = vi.fn().mockResolvedValue({ tableName: 'x', rowCount: 1, columns: [] });
@@ -4910,212 +4893,7 @@ describe('imfQueryDataset', () => {
       expect(envelopeChars(response)).toBeLessThanOrEqual(100_000);
     });
 
-    /** The series-attribute block of the formatter that capped the table at 20 rows. */
-    const legacyCappedBlock = (result: {
-      series_attributes: { unit: string | null; scale: string | null; decimals: number | null };
-      series_metadata: AttributeEntry[];
-      staged: boolean;
-    }) => {
-      const scaleLabel = (scale: string | null) =>
-        scale == null
-          ? null
-          : scale === '0'
-            ? 'published in units'
-            : `published in units of 10^${scale}`;
-      const cell = (text: string | null) =>
-        text == null ? '—' : text.replace(/[\\|`]/g, '\\$&').replace(/\r\n|\r|\n/g, ' ');
-      const { unit, scale, decimals } = result.series_attributes;
-      const primaryMeta = [
-        unit,
-        scaleLabel(scale),
-        decimals != null ? `${decimals} decimals` : null,
-      ]
-        .filter(Boolean)
-        .join(' | ');
-      const shown = result.series_metadata.slice(0, 20);
-      const lines = [
-        `\n**Series attributes** — ${shown.length} of ${result.series_metadata.length} series shown; every entry remains in structuredContent${result.staged ? ', and every canvas row carries its own unit, scale, and decimals' : ''}\n`,
-        '| Series Key | Unit | Scale | Decimals |',
-        '|:-----------|:-----|:------|---------:|',
-        ...shown.map(
-          (entry) =>
-            `| ${cell(entry.series_key)} | ${cell(entry.unit)} | ${cell(scaleLabel(entry.scale))} | ${entry.decimals ?? '—'} |`,
-        ),
-      ];
-      if (primaryMeta) {
-        lines.push(
-          `\n\`series_attributes\` describes the first row (${shown[0]?.series_key ?? ''}): ${primaryMeta}\n`,
-        );
-      }
-      return lines.join('\n');
-    };
-
-    /** The rendered text from the attribute heading up to the Observations line. */
-    const renderedBlock = (text: string) =>
-      text.slice(text.indexOf('**Series attributes**'), text.indexOf('**Observations:**'));
-
-    it.each([
-      ['five shared combinations', overflowingEntries(1_250)],
-      [
-        'twenty distinct combinations with null scale and decimals',
-        Array.from({ length: 1_250 }, (_, i) => ({
-          series_key: `C${String(i).padStart(4, '0')}.PPI.IX.M`,
-          unit: `U${i}`,
-          scale: null,
-          decimals: null,
-        })),
-      ],
-      [
-        'twenty distinct combinations, the first with no attribute at all',
-        Array.from({ length: 1_250 }, (_, i) => ({
-          series_key: `C${String(i).padStart(4, '0')}.PPI.IX.M`,
-          unit: i === 0 ? null : `U${i}`,
-          scale: null,
-          decimals: null,
-        })),
-      ],
-    ])('costs no more in the fallback than the capped table did, for %s', (_label, entries) => {
-      for (const staged of [false, true]) {
-        const result = {
-          dataflow_id: 'PI',
-          key: '*.*.*.M',
-          observations: [],
-          series_attributes: {
-            unit: entries[0]!.unit,
-            scale: entries[0]!.scale,
-            decimals: entries[0]!.decimals,
-          },
-          series_metadata: entries,
-          observation_count: entries.length,
-          staged,
-          truncated: true,
-          ...(staged
-            ? { canvas_id: 'cv-1234567', table_name: 'imf_0123abcd' }
-            : { retrieval_guidance: 'Narrow the key.' }),
-          source: 'Source: International Monetary Fund, Prices, https://data.imf.org/',
-        };
-        const text = (imfQueryDataset.format!(result)[0] as { text: string }).text;
-        const fallback = renderedBlock(text);
-        const legacy = legacyCappedBlock(result);
-
-        expect(fallback).toContain('20 of 1250 series shown');
-        expect(JSON.stringify(fallback).length).toBeLessThanOrEqual(
-          JSON.stringify(renderedBlock(`${legacy}\n**Observations:**`)).length,
-        );
-      }
-    });
-
-    it('chooses the fallback when the missing_series and unresolved_attributes fields push full rendering over', () => {
-      // 1,100 series fit fully on their own; the #60 and #62 fields are part of
-      // the same fixed part, so adding them must tip the choice.
-      const entries = overflowingEntries(1_100);
-      const base = {
-        dataflow_id: 'WEO',
-        key: '*.NGDPD.A',
-        observations: [],
-        series_attributes: { unit: null, scale: '0', decimals: 0 },
-        series_metadata: entries,
-        observation_count: entries.length,
-        staged: false,
-        truncated: false,
-        source:
-          'Source: International Monetary Fund, World Economic Outlook, https://data.imf.org/',
-      };
-      const heading = (result: Parameters<NonNullable<typeof imfQueryDataset.format>>[0]) =>
-        attributeTable((imfQueryDataset.format!(result)[0] as { text: string }).text)?.heading ??
-        '';
-
-      expect(heading(base)).not.toMatch(/\d+ of \d+ series/);
-      const withExtras = {
-        ...base,
-        missing_series: Array.from({ length: 20 }, (_, i) => ({
-          series_key: `M${String(i).padStart(4, '0')}.PPI.IX.M`,
-          reason: 'no_data' as const,
-        })),
-        missing_series_count: 20,
-        unresolved_attributes: {
-          concepts: ['unit' as const],
-          series_count: 1_100,
-          guidance: 'Retry the query. '.repeat(400),
-        },
-      };
-      expect(heading(withExtras)).toContain('20 of 1100 series shown');
-    });
-
-    it('falls back rather than failing when the notice is what pushes the full table over', async () => {
-      /**
-       * Without its notice, the result for 1,153 of these series fits the budget
-       * with the full table and no observation; the duplicate NGDPD member adds a
-       * dropped-member notice to both channels, which the full table leaves no
-       * room for. The window spans that band on either side.
-       */
-      const responses = new Map<number, Awaited<ReturnType<typeof runToolContract>>>();
-      for (let count = 1_150; count <= 1_160; count++) {
-        serveSeries(overflowingEntries(count));
-        responses.set(
-          count,
-          await runToolContract(imfQueryDataset, {
-            dataflow_id: 'WEO',
-            key: '*.NGDPD+NGDPD.A',
-            last_n_observations: 1,
-          }),
-        );
-      }
-
-      const failed = [...responses].filter(([, response]) => response.isError);
-      expect(failed.map(([count]) => count)).toEqual([]);
-      for (const [count, response] of responses) {
-        const structured = response.structuredContent as { notice?: string; key?: string };
-        const text = textOf(response);
-
-        expect(structured.key).toBe('*.NGDPD.A');
-        expect(structured.notice).toContain('position 2 (INDICATOR): 1 duplicate + member');
-        expect(text).toContain(structured.notice);
-        expect(attributeTable(text)?.heading).toContain(`20 of ${count} series shown`);
-        expect(envelopeChars(response)).toBeLessThanOrEqual(100_000);
-      }
-    });
-
-    it('keeps the longest notice it can compose inside the budget on either side of the full-table boundary', async () => {
-      // Every position drops members and names a dimension id of characters JSON
-      // escapes six-fold, and every label is unparseable and as costly: the
-      // largest notice this key shape can carry, after clipping.
-      const escaped = '\u0001'.repeat(60);
-      mockSvc.fetchDataflowStructure.mockResolvedValue({
-        ...MOCK_STRUCTURE,
-        dimensions: MOCK_STRUCTURE.dimensions.map((dimension, index) => ({
-          ...dimension,
-          id: `${escaped}${index}`,
-        })),
-      });
-      const renderings = new Set<string>();
-      for (let count = 1_060; count <= 1_120; count += 2) {
-        serveSeries(overflowingEntries(count), (_entry, index) => ({
-          time_period: `${escaped}${index}`,
-        }));
-
-        const response = await runToolContract(imfQueryDataset, {
-          dataflow_id: 'WEO',
-          key: 'C0000++C0000.NGDPD+NGDPD+.A++A',
-          start_period: '2020',
-        });
-        const structured = response.structuredContent as { notice?: string };
-        const text = textOf(response);
-
-        expect(response.isError, `${count} series`).not.toBe(true);
-        expect(envelopeChars(response), `${count} series`).toBeLessThanOrEqual(100_000);
-        expect(structured.notice).toContain(`(${'\u0001'.repeat(40)}…)`);
-        expect(structured.notice).toContain(`observation(s) carry a period label`);
-        expect(text).toContain(structured.notice);
-        renderings.add(
-          /\d+ of \d+ series shown/.test(attributeTable(text)?.heading ?? '') ? 'fallback' : 'full',
-        );
-      }
-      // The window spans the point where the full table stops fitting beside the notice.
-      expect(renderings).toEqual(new Set(['full', 'fallback']));
-    });
-
-    it('clips a long dimension id and period label a notice quotes', async () => {
+    it('preserves a long dimension id and period label in the composed notice', async () => {
       mockSvc.fetchDataflowStructure.mockResolvedValue({
         ...MOCK_STRUCTURE,
         dimensions: MOCK_STRUCTURE.dimensions.map((dimension, index) =>
@@ -5138,10 +4916,8 @@ describe('imfQueryDataset', () => {
       });
       const notice = (response.structuredContent as { notice?: string }).notice ?? '';
 
-      expect(notice).toContain(`position 2 (INDICATOR_${'X'.repeat(30)}…): 1 duplicate + member`);
-      expect(notice).toContain(`(2023-W07-${'Y'.repeat(31)}…)`);
-      expect(notice).not.toContain('X'.repeat(31));
-      expect(notice).not.toContain('Y'.repeat(32));
+      expect(notice).toContain(`position 2 (INDICATOR_${'X'.repeat(60)}): 1 duplicate + member`);
+      expect(notice).toContain(`(${label})`);
       expect(textOf(response)).toContain(notice);
       // structuredContent keeps the label whole on the observation itself.
       expect(
@@ -5149,36 +4925,41 @@ describe('imfQueryDataset', () => {
           .observations[0]?.time_period,
       ).toBe(label);
     });
-
-    it('still fails as response_too_large when the series metadata alone overflows', async () => {
-      const entries = Array.from({ length: 2_000 }, (_, i) => ({
-        series_key: `C${String(i).padStart(4, '0')}.B1GQ.S1.XDC.A`,
-        unit: 'XDC',
-        scale: '6',
-        decimals: 2,
-      }));
-      serveSeries(entries);
-
-      const response = await runToolContract(imfQueryDataset, {
-        dataflow_id: 'WEO',
-        key: '*.NGDPD.A',
-        last_n_observations: 1,
-      });
-
-      expect(
-        (response.structuredContent as { error?: { data?: { reason?: string } } }).error?.data
-          ?.reason,
-      ).toBe('response_too_large');
-    });
   });
 
   // -------------------------------------------------------------------------
   // #76: a staged result carries a preview bounded by count, never by characters
   // -------------------------------------------------------------------------
 
+  it.each(['**GDP**', '&amp;', '[GDP](https://example.invalid/gdp)'])(
+    'preserves the literal IMF code label %s in both response surfaces',
+    async (name) => {
+      mockSvc.fetchDataflowStructure.mockResolvedValue({
+        ...MOCK_STRUCTURE,
+        dimensions: MOCK_STRUCTURE.dimensions.map((dimension, index) =>
+          index === 0 ? { ...dimension, codelist: [{ id: 'USA', name }] } : dimension,
+        ),
+      });
+      const response = await runToolContract(imfQueryDataset, {
+        dataflow_id: 'WEO',
+        key: 'USA.NGDP_RPCH.A',
+      });
+      const match = textOf(response).match(/```json\n([\s\S]+)\n```/);
+      expect(match?.[1]).toBeDefined();
+      const label = { code: 'USA', dimension: 'COUNTRY', name };
+      expect(JSON.parse(match?.[1] ?? '{}').code_labels).toContainEqual(label);
+      expect(textOf(response)).toContain('Value (base units)');
+      expect(response.structuredContent).toMatchObject({
+        code_labels: expect.arrayContaining([label]),
+      });
+    },
+  );
+
   describe('#76 staged previews', () => {
     interface StagedShape {
       canvas_id: string;
+      code_labels: Array<{ code: string; dimension: string; name: string | null }>;
+      codes_table_name: string;
       notice?: string;
       observation_count: number;
       observations: Array<{ series_key: string; time_period: string; value: number | null }>;
@@ -5311,7 +5092,7 @@ describe('imfQueryDataset', () => {
     ) => {
       expect(structured.staged).toBe(true);
       expect(structured.observation_count).toBe(observations.length);
-      expect(registered).toHaveLength(1);
+      expect(registered).toHaveLength(2);
       expect(registered[0]?.map((row) => [row.series_key, row.time_period])).toEqual(
         observations.map((obs) => [obs.series_key, obs.time_period]),
       );
@@ -5357,7 +5138,8 @@ describe('imfQueryDataset', () => {
           else expect(structured.series_metadata).toHaveLength(Math.min(count, 20));
           if (seriesCount === undefined) {
             expect(structured).not.toHaveProperty('series_count');
-            expect(structured.retrieval_guidance).toBe(STAGE_GUIDANCE);
+            expect(structured.retrieval_guidance).toContain(STAGE_GUIDANCE);
+            expect(structured.retrieval_guidance).toContain(structured.codes_table_name);
             expect(text).not.toMatch(/\d+ of \d+ series shown/);
           } else {
             expect(structured.series_count).toBe(seriesCount);
@@ -5426,19 +5208,20 @@ describe('imfQueryDataset', () => {
       },
     );
 
-    it('advertises series_count as optional and response_too_large as a result that was not staged', () => {
+    it('advertises series_count as optional and labels for a staged preview', () => {
       const schema = z.toJSONSchema(imfQueryDataset.output) as {
         properties: Record<string, JsonSchemaNode>;
         required?: string[];
       };
-      const tooLarge = imfQueryDataset.errors?.find((e) => e.reason === 'response_too_large');
+      const reasons = imfQueryDataset.errors?.map((entry) => entry.reason);
 
       expect(schema.properties.series_count?.description).toMatch(/present only/i);
       expect(schema.properties.series_count?.description).toContain(
         `${distinctQuery('<table_name>')} returns the attributes of every one.`,
       );
       expect(schema.required ?? []).not.toContain('series_count');
-      expect(tooLarge?.when).toMatch(/^The result is not staged — DataCanvas is not enabled/);
+      expect(reasons).not.toContain('response_too_large');
+      expect(schema.properties.code_labels?.description).toContain('preview series');
     });
 
     describe('on a DuckDB canvas', () => {
@@ -5506,10 +5289,83 @@ describe('imfQueryDataset', () => {
           });
         }
       });
+
+      it('#80 stages the full lookup, joins without duplicate observations, and previews only selected labels', async () => {
+        serve(fixture(25, 2, 'period'));
+        mockSvc.fetchDataflowStructure.mockResolvedValue({
+          ...MOCK_STRUCTURE,
+          dimensions: [
+            {
+              ...MOCK_STRUCTURE.dimensions[0],
+              codelist: [
+                { id: 'C0000', name: 'Economy zero' },
+                { id: 'C0024', name: 'Economy twenty-four' },
+              ],
+            },
+            MOCK_STRUCTURE.dimensions[1],
+            { ...MOCK_STRUCTURE.dimensions[2], codelist: [{ id: 'A', name: 'Annual' }] },
+          ],
+        });
+        const { structured, text } = await stage({ key: '*.*.A', output_mode: 'canvas' }, 'test');
+        const instance = await canvas.acquire(
+          structured.canvas_id,
+          createMockContext({ tenantId: 'test' }),
+        );
+        const joined = await instance.query(
+          `SELECT o.series_key, c.name FROM ${structured.table_name} AS o LEFT JOIN ${structured.codes_table_name} AS c ON c.dimension = 'COUNTRY' AND c.code = split_part(o.series_key, '.', 1) ORDER BY o.series_key, o.time_period`,
+        );
+        expect(joined.rows).toHaveLength(50);
+        expect(joined.rows[0]).toEqual({ series_key: 'C0000.NGDPD.A', name: 'Economy zero' });
+        expect(joined.rows[2]).toEqual({ series_key: 'C0001.NGDPD.A', name: null });
+        expect(joined.rows.at(-1)).toEqual({
+          series_key: 'C0024.NGDPD.A',
+          name: 'Economy twenty-four',
+        });
+        expect(
+          structured.code_labels.filter((entry) => entry.dimension === 'COUNTRY'),
+        ).toHaveLength(20);
+        expect(structured.code_labels.some((entry) => entry.code === 'C0024')).toBe(false);
+        expect(text).toContain('| COUNTRY | C0000 | Economy zero |');
+        expect(text).not.toContain('Economy twenty-four');
+        expect(text).toContain(structured.codes_table_name);
+      });
+
+      it.each(['registration failure', 'cancellation'] as const)(
+        '#80 reclaims committed tables after %s',
+        async (failure) => {
+          const controller = new AbortController();
+          const ctx = createMockContext({
+            tenantId: 'test',
+            signal: controller.signal,
+            errors: imfQueryDataset.errors,
+          });
+          const instance = await canvas.acquire(undefined, ctx);
+          await instance.registerTable('existing', [{ untouched: 1 }]);
+          const failureReason = new Error(failure);
+          vi.spyOn(canvas, 'acquire').mockResolvedValue(instance);
+          const originalRegister = instance.registerTable.bind(instance);
+          vi.spyOn(instance, 'registerTable').mockImplementation(async (name, rows, options) => {
+            if (failure === 'registration failure' && name.endsWith('_codes')) throw failureReason;
+            const table = await originalRegister(name, rows, options);
+            if (failure === 'cancellation' && name.endsWith('_codes'))
+              controller.abort(failureReason);
+            return table;
+          });
+          serve(fixture(2, 2, 'period'));
+          const input = imfQueryDataset.input.parse({
+            dataflow_id: 'WEO',
+            key: '*.*.A',
+            output_mode: 'canvas',
+            canvas_id: instance.canvasId,
+          });
+          await expect(imfQueryDataset.handler(input, ctx)).rejects.toBe(failureReason);
+          expect((await instance.describe()).map((table) => table.name)).toEqual(['existing']);
+        },
+      );
     });
   });
 
-  describe('#74 the order observations follow, as the contract and the resume guidance state it', () => {
+  describe('#74 the order observations follow', () => {
     it('states the order on observations as the dates each period spans, earliest first', () => {
       const schema = z.toJSONSchema(imfQueryDataset.output) as {
         properties: Record<string, JsonSchemaNode>;
@@ -5519,64 +5375,6 @@ describe('imfQueryDataset', () => {
       expect(description).toContain('dates each period spans');
       expect(description).toContain('earliest');
       expect(description).not.toContain('oldest period first');
-    });
-
-    it('warns that resuming a canvas-off cut returns again the rows that overlap the resume period', async () => {
-      mockSvc.fetchData.mockResolvedValue({
-        ...MOCK_QUERY_RESULT,
-        observations: Array.from({ length: 3_000 }, (_, period) => ({
-          series_key: 'USA.NGDP_RPCH.A',
-          time_period: `${1000 + period}`,
-          value: period + 0.123456,
-          status: null,
-        })),
-      });
-
-      const response = await runToolContract(imfQueryDataset, {
-        dataflow_id: 'WEO',
-        key: 'USA.NGDP_RPCH.A',
-      });
-      const structured = response.structuredContent as TruncatedInline;
-      const last = structured.observations.at(-1)?.time_period;
-
-      expect(structured.truncated).toBe(true);
-      expect(structured.retrieval_guidance).toContain(`set start_period to ${last}`);
-      expect(structured.retrieval_guidance).toMatch(/already returned whose period overlaps it/);
-      expect(structured.retrieval_guidance).not.toContain('it is returned again in full');
-      expect(textOf(response)).toContain(structured.retrieval_guidance);
-    });
-
-    it('names no resume period when every row returned overlaps it, since resuming there returns the same rows', async () => {
-      mockSvc.fetchData.mockResolvedValue(SHARED_PERIOD_RESULT);
-
-      const first = await runToolContract(imfQueryDataset, {
-        dataflow_id: 'WEO',
-        key: '*.NGDPD.A',
-      });
-      const structured = first.structuredContent as TruncatedInline;
-      const shown = structured.observations;
-      const last = shown.at(-1)?.time_period;
-
-      expect(structured.truncated).toBe(true);
-      expect(shown.length).toBeGreaterThan(0);
-      expect(shown.every((obs) => obs.time_period === '2020')).toBe(true);
-
-      // The stall: start_period at that period reaches no row the first call did not return.
-      const resumed = await runToolContract(imfQueryDataset, {
-        dataflow_id: 'WEO',
-        key: '*.NGDPD.A',
-        start_period: last,
-      });
-      const again = (resumed.structuredContent as TruncatedInline).observations;
-      expect(again.length).toBeLessThanOrEqual(shown.length);
-      expect(again).toEqual(shown.slice(0, again.length));
-
-      for (const channel of [structured.retrieval_guidance, textOf(first)]) {
-        expect(channel).not.toContain('set start_period to');
-        expect(channel).toContain(`Every row returned overlaps time_period ${last}`);
-        expect(channel).toContain('narrow the key to fewer series');
-        expect(channel).toContain('CANVAS_PROVIDER_TYPE=duckdb');
-      }
     });
   });
 
@@ -5600,9 +5398,7 @@ describe('imfQueryDataset', () => {
     const NOT_FOUND_RECOVERY =
       'Omit canvas_id to stage the result on a fresh canvas. The tables staged on the expired canvas went with it, so stage again each one you still need.';
     const CAPACITY_RECOVERY =
-      'Pass a canvas_id you already hold to stage the result on it, or use output_mode="auto" to receive the result inline, cut to the response budget when it does not fit.';
-    const AT_CAP_TOO_LARGE_HINT =
-      'DataCanvas is at its canvas cap, so the result could not be staged. Pass a canvas_id you already hold to stage it there, or narrow the dimension key to fewer series so the full series_metadata fits in one response.';
+      'Pass a canvas_id you already hold to stage the result on it, or use output_mode="auto" to receive the complete result inline.';
 
     /** The framework's own hints, which this tool's recovery replaces. */
     const FRAMEWORK_NOT_FOUND_HINT = 'Re-run the tool that produced this canvas_id';
@@ -5688,6 +5484,7 @@ describe('imfQueryDataset', () => {
         );
         expect((await instance.describe()).map((table) => table.name)).toEqual([
           structured.table_name,
+          `${structured.table_name}_codes`,
         ]);
       },
     );
@@ -5739,9 +5536,9 @@ describe('imfQueryDataset', () => {
     });
 
     it.each([
-      ['a prefix of the result', OVER_BUDGET],
+      ['every row', OVER_BUDGET],
       [
-        'no observations, when not even the first one fits',
+        'every row including the very wide first row',
         [
           {
             series_key: 'USA.NGDP_RPCH.A',
@@ -5753,62 +5550,27 @@ describe('imfQueryDataset', () => {
         ],
       ],
     ])(
-      'auto over budget with no canvas_id at the canvas cap returns %s inline, guided on both surfaces',
+      'auto over budget with no canvas_id at the canvas cap returns %s inline on both surfaces',
       async (_label, observations) => {
         mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, observations });
         await realCanvas(1);
 
         const response = await call({});
-        const structured = response.structuredContent as TruncatedInline;
+        const structured = response.structuredContent as InlineResult;
         const text = textOf(response);
-        const shown = structured.observations;
-        const last = shown.at(-1)?.time_period;
-        const extent = last
-          ? `observations holds the first ${shown.length} of ${observations.length} in time order, through time_period ${last}`
-          : `observations is empty: not even the first of ${observations.length} fits the response budget`;
-        const resume = last
-          ? `set start_period to ${last} to continue from that period (rows already returned whose period overlaps it come back again), `
-          : '';
-
         expect(response.isError).toBeFalsy();
         expect(structured).toMatchObject({
           staged: false,
-          truncated: true,
+          truncated: false,
           observation_count: observations.length,
+          observations,
         });
         expect(structured).not.toHaveProperty('canvas_id');
         expect(structured).not.toHaveProperty('table_name');
-        expect(shown).toEqual(observations.slice(0, shown.length));
-        expect(envelopeChars(response)).toBeLessThanOrEqual(100_000);
-        if (last) expect(envelopeChars(response)).toBeGreaterThan(99_000);
-        expect(structured.retrieval_guidance).toBe(
-          `${extent}. DataCanvas is at its canvas cap, so the rest was not staged. To reach it, pass a canvas_id you already hold to stage the full result there, narrow the key to fewer series, ${resume}bound the window with start_period/end_period, or use last_n_observations for each series' latest values.`,
-        );
-        expect(text).toContain(`\n> ${structured.retrieval_guidance}`);
-        expect(text).toContain('**Staged:** false | **Truncated:** true');
-        for (const channel of [structured.retrieval_guidance, text]) {
-          expect(channel).not.toContain('not enabled');
-          expect(channel).not.toContain('CANVAS_PROVIDER_TYPE');
-        }
+        expect(structured).not.toHaveProperty('retrieval_guidance');
+        expect(text).toContain(observations[0]?.status ?? '**Truncated:** false');
       },
     );
-
-    it('at the canvas cap names only a held canvas_id and a narrower key when every row returned overlaps the last period', async () => {
-      mockSvc.fetchData.mockResolvedValue(SHARED_PERIOD_RESULT);
-      await realCanvas(1);
-
-      const response = await call({ key: '*.NGDPD.A' });
-      const structured = response.structuredContent as TruncatedInline;
-      const shown = structured.observations;
-      const last = shown.at(-1)?.time_period;
-      const extent = `observations holds the first ${shown.length} of ${SHARED_PERIOD_RESULT.observations.length} in time order, through time_period ${last}`;
-
-      expect(structured).toMatchObject({ staged: false, truncated: true });
-      expect(structured.retrieval_guidance).toBe(
-        `${extent}. DataCanvas is at its canvas cap, so the rest was not staged. Every row returned overlaps time_period ${last}, so start_period ${last} would return these same rows: that one period across this many series does not fit the response budget. To reach it, pass a canvas_id you already hold to stage the full result there, or narrow the key to fewer series.`,
-      );
-      expect(textOf(response)).toContain(`\n> ${structured.retrieval_guidance}`);
-    });
 
     it('records the auto-mode fallback at warning, since nothing else shows the cap was hit', async () => {
       mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, observations: OVER_BUDGET });
@@ -5823,10 +5585,10 @@ describe('imfQueryDataset', () => {
         (entry) => entry.level === 'warning',
       );
 
-      expect(result).toMatchObject({ staged: false, truncated: true });
+      expect(result).toMatchObject({ staged: false, truncated: false });
       expect(warnings).toHaveLength(1);
       expect(warnings[0]?.msg).toBe(
-        'DataCanvas is at its canvas cap; the over-budget result was returned inline, cut to the response budget',
+        'DataCanvas is at its canvas cap; the complete result was returned inline',
       );
       expect(warnings[0]?.data).toMatchObject({
         dataflowId: 'WEO',
@@ -5836,7 +5598,7 @@ describe('imfQueryDataset', () => {
       });
     });
 
-    it('fails as response_too_large naming a held canvas_id when the series metadata alone overflows at the canvas cap', async () => {
+    it('returns the entire series inventory inline when automatic staging reaches capacity', async () => {
       const series = Array.from(
         { length: 1_200 },
         (_, index) => `C${String(index).padStart(4, '0')}.${'LONG_INDICATOR_'.repeat(8)}.A`,
@@ -5854,24 +5616,14 @@ describe('imfQueryDataset', () => {
       await realCanvas(1);
 
       const response = await call({ key: '*.NGDPD.A' });
-      const error = contractError(response);
-      const text = textOf(response);
-
-      expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
-      expect(error.message).toMatch(
-        /^The result's full series metadata requires \d+ serialized characters before any observation \(budget 100000\)\.$/,
-      );
-      expect(error.data).toMatchObject({
-        reason: 'response_too_large',
-        seriesCount: 1_200,
-        budgetChars: 100_000,
-        recovery: { hint: AT_CAP_TOO_LARGE_HINT },
+      const structured = response.structuredContent as InlineResult;
+      expect(structured).toMatchObject({
+        staged: false,
+        truncated: false,
+        observation_count: 1_200,
       });
-      expect(text).toContain(`Recovery: ${AT_CAP_TOO_LARGE_HINT}`);
-      for (const wording of [error.message, text]) {
-        expect(wording).not.toContain('not enabled');
-        expect(wording).not.toContain('CANVAS_PROVIDER_TYPE');
-      }
+      expect(structured.series_metadata?.map((entry) => entry.series_key)).toEqual(series);
+      expect([...cellsByKey(textOf(response)).keys()]).toEqual(series);
     });
 
     /** A failure acquisition can raise that this tool must not translate or absorb. */
@@ -5960,27 +5712,9 @@ describe('imfQueryDataset', () => {
     it.each([
       ['canvas_not_found', 'an expired canvas_id', { canvas_id: EXISTING_CANVAS_ID }, 'notFound'],
       ['canvas_capacity_exhausted', 'output_mode canvas at the cap', {}, 'atCap'],
-      ['response_too_large', 'auto mode at the cap, metadata overflowing', {}, 'atCap'],
     ] as const)(
       'keeps the acquisition refusal as the cause of %s (%s)',
       async (reason, _label, id, kind) => {
-        const overflow = reason === 'response_too_large';
-        if (overflow) {
-          const series = Array.from(
-            { length: 1_200 },
-            (_, index) => `C${String(index).padStart(4, '0')}.${'LONG_INDICATOR_'.repeat(8)}.A`,
-          );
-          mockSvc.fetchData.mockResolvedValue({
-            ...MOCK_QUERY_RESULT,
-            observations: series.map((series_key, index) => ({
-              series_key,
-              time_period: '2023',
-              value: index,
-              status: null,
-            })),
-            seriesAttributesByKey: Object.fromEntries(series.map((key) => [key, NGDPD_ATTRS])),
-          });
-        }
         const refused = refusal[kind]();
         (getCanvas as ReturnType<typeof vi.fn>).mockReturnValue({
           acquire: vi.fn(() => Promise.reject(refused)),
@@ -5988,8 +5722,8 @@ describe('imfQueryDataset', () => {
         const ctx = createMockContext({ tenantId: 'test', errors: imfQueryDataset.errors });
         const input = imfQueryDataset.input.parse({
           dataflow_id: 'WEO',
-          key: overflow ? '*.NGDPD.A' : 'USA.NGDP_RPCH.A',
-          ...(overflow ? {} : { output_mode: 'canvas' }),
+          key: 'USA.NGDP_RPCH.A',
+          output_mode: 'canvas',
           ...id,
         });
 
@@ -6019,7 +5753,7 @@ describe('imfQueryDataset', () => {
       },
     );
 
-    it('declares both canvas reasons with this tool’s recovery, and response_too_large for any unstaged result', () => {
+    it('declares both canvas acquisition reasons with this tool’s recovery', () => {
       const entry = (reason: string) => imfQueryDataset.errors?.find((e) => e.reason === reason);
 
       expect(entry('canvas_not_found')).toEqual({
@@ -6037,9 +5771,7 @@ describe('imfQueryDataset', () => {
         severity: 'warning',
         recovery: CAPACITY_RECOVERY,
       });
-      expect(entry('response_too_large')?.when).toBe(
-        'The result is not staged — DataCanvas is not enabled, or an auto-mode call without canvas_id found it at its canvas cap — and its fixed part, the full series_metadata, exceeds the response budget before any observation can be included; a staged result never fails this way',
-      );
+      expect(entry('response_too_large')).toBeUndefined();
     });
 
     it('says before the call how an expired canvas_id and the canvas cap behave', () => {
@@ -6049,7 +5781,7 @@ describe('imfQueryDataset', () => {
       const canvasId = imfQueryDataset.input.shape.canvas_id.description ?? '';
 
       expect(imfQueryDataset.description).toContain(
-        'Without DataCanvas, or with it at its canvas cap when an auto-mode call omits canvas_id, a larger result returns its earliest observations with truncated=true',
+        'Inline results are complete, including when auto mode reaches the canvas cap.',
       );
       expect(canvasId).toContain(
         'A canvas_id that has expired fails as canvas_not_found once the result is staged: omit it to stage onto a fresh canvas.',
@@ -6058,11 +5790,9 @@ describe('imfQueryDataset', () => {
         'At the canvas cap only a canvas_id you hold can stage; omitted there, auto mode returns the result inline and output_mode="canvas" fails as canvas_capacity_exhausted.',
       );
       expect(schema.properties.truncated?.description).toContain(
-        'staged=false and truncated=true when the full result exceeds the response budget and was not staged: DataCanvas is not enabled, or an auto-mode call without canvas_id found it at its canvas cap.',
+        'Inline results always return the full selection.',
       );
-      expect(schema.properties.retrieval_guidance?.description).toContain(
-        'on a result truncated without staging, where it says why (DataCanvas is not enabled, or at its canvas cap)',
-      );
+      expect(schema.properties.retrieval_guidance?.description).toContain('Present when staged.');
     });
   });
 
@@ -6285,6 +6015,7 @@ describe('imfQueryDataset', () => {
       const escaped = 'APRIL\\|2016 \\`x\\`';
       const single = (
         imfQueryDataset.format!({
+          code_labels: [],
           dataflow_id: 'CPI',
           key: 'USA.CPI._T.IX.M',
           observations: [
@@ -6305,6 +6036,7 @@ describe('imfQueryDataset', () => {
       ).text;
       const multi = (
         imfQueryDataset.format!({
+          code_labels: [],
           dataflow_id: 'CPI',
           key: 'USA+GBR.CPI._T.IX.M',
           observations: [],
@@ -6536,10 +6268,10 @@ describe('imfQueryDataset', () => {
   });
 
   // -------------------------------------------------------------------------
-  // #74: following the canvas-off resume guidance reaches every row
+  // #74: mixed-frequency ordering across the full selection
   // -------------------------------------------------------------------------
 
-  describe('#74 resuming a canvas-off cut reaches every row', () => {
+  describe('#74 mixed-frequency selection remains chronologically ordered', () => {
     const KEY = 'USA+GBR+DEU+FRA+JPN.CPI.*';
     const YEARS = Array.from({ length: 16 }, (_, index) => 1990 + index);
     const LABELS_OF: Record<string, (year: number) => string[]> = {
@@ -6568,41 +6300,17 @@ describe('imfQueryDataset', () => {
       ),
     );
 
-    it('returns every row across the calls, each resuming from the last period returned', async () => {
+    it('returns every row in order through one call without a canvas', async () => {
       mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, key: KEY, observations: ROWS });
-      const returned = new Set<string>();
-      const resumedFrom: string[] = [];
-      let start_period = '1990';
-      let complete = false;
-
-      for (let call = 0; call < 10 && !complete; call++) {
-        const response = await runToolContract(imfQueryDataset, {
-          dataflow_id: 'CPI',
-          key: KEY,
-          start_period,
-        });
-        const structured = response.structuredContent as {
-          observations: Array<{ series_key: string; time_period: string }>;
-          truncated: boolean;
-        };
-        for (const obs of structured.observations) {
-          returned.add(`${obs.series_key} ${obs.time_period}`);
-        }
-        const last = structured.observations.at(-1)?.time_period;
-        complete = !structured.truncated;
-        if (!complete && last) {
-          resumedFrom.push(last);
-          start_period = last;
-        }
-      }
-
-      expect(complete).toBe(true);
-      expect(resumedFrom.length).toBeGreaterThan(0);
-      expect(
-        ROWS.map((obs) => `${obs.series_key} ${obs.time_period}`).filter(
-          (row) => !returned.has(row),
-        ),
-      ).toEqual([]);
+      const response = await runToolContract(imfQueryDataset, {
+        dataflow_id: 'CPI',
+        key: KEY,
+        start_period: '1990',
+      });
+      const structured = response.structuredContent as InlineResult;
+      expect(structured.observations).toEqual(ROWS);
+      expect(structured.truncated).toBe(false);
+      expect(structured).not.toHaveProperty('retrieval_guidance');
     });
 
     it('lists series_metadata by first appearance in that order, with series_attributes its first entry', async () => {

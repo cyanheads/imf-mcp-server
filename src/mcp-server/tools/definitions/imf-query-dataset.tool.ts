@@ -6,13 +6,12 @@
  * Periods are compared as the date spans they name, so a bound coarser than the
  * observation frequency covers every sub-period inside it. A key resolving to
  * several series carries each one's own unit/scale/decimals and reference
- * period, inline and on the canvas, and content[] renders them for every series
- * whenever they fit the response budget. A requested series of a + key that
- * came back empty is named with its reason, and attributes a failed recovery
- * request left null are disclosed.
+ * period, inline and on the canvas. Both response surfaces carry the selected
+ * series. A requested series of a + key that came back empty is named with its
+ * reason, and attributes a failed recovery request left null are disclosed.
  * Large result sets spill to DataCanvas for SQL analysis and return a preview
- * bounded by count: the first 20 series and at most 100 observations. Without a
- * canvas they are cut to the response budget as a prefix of the result order.
+ * bounded by count: the first 20 series and at most 100 observations. Inline
+ * results carry the entire selection.
  * @module mcp-server/tools/definitions/imf-query-dataset.tool
  */
 
@@ -20,25 +19,60 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema, type ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
-import { tableCell } from '@/mcp-server/markdown-table.js';
+import { foldWholeKeys, nearestCodes, resolveCode } from '@/mcp-server/dataset-key.js';
+import { requiresLiteralLabel, tableCell } from '@/mcp-server/markdown-table.js';
 import { blankAsUnset, blankAsUnsetNumber } from '@/mcp-server/optional-input.js';
+import { codeLabelSchema, seriesCodeLabels } from '@/mcp-server/series-code-labels.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
 import { type PeriodSpan, periodSpan } from '@/services/imf-sdmx/time-period.js';
 import type {
   AvailabilityResult,
-  CodelistEntry,
   GroupedSeriesAttribute,
   Observation,
   SeriesAttributes,
   UnresolvedGroupAttributes,
 } from '@/services/imf-sdmx/types.js';
+import { WEO_GROUP_ATTRIBUTES } from '@/services/imf-sdmx/weo-attributes.js';
 
-/**
- * Maximum serialized size of an inline tool result, across both MCP result
- * channels: past it a result is staged, or without DataCanvas cut to fit.
- */
-const RESPONSE_BUDGET_CHARS = 100_000;
+const weoFields = {
+  latest_actual_annual_data: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      'Latest actual annual data period as published by WEO, including fiscal-year notation. Null when unknown.',
+    ),
+  base_year: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      'Base year as published for this WEO series, including fiscal-year notation. Null when unknown.',
+    ),
+  country_update_date: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('Country update date as published by WEO. Null when unknown.'),
+  methodology_notes: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('Full WEO methodology text when requested. Null when unknown.'),
+};
+
+function weoMetadata(attributes: SeriesAttributes | undefined, includeNotes: boolean) {
+  return {
+    latest_actual_annual_data: attributes?.latest_actual_annual_data ?? null,
+    base_year: attributes?.base_year ?? null,
+    country_update_date: attributes?.country_update_date ?? null,
+    ...(includeNotes ? { methodology_notes: attributes?.methodology_notes ?? null } : {}),
+  };
+}
+
+/** Serialized result size above which auto mode attempts to stage on DataCanvas. */
+const AUTO_STAGE_THRESHOLD_CHARS = 100_000;
 
 /** Framework-style random suffix for explicitly registered IMF canvas tables. */
 const TABLE_NAME_CHARS = '0123456789abcdef';
@@ -54,21 +88,6 @@ const IMF_DATA_PORTAL = 'https://data.imf.org/';
  * and the formatted channel still says what the structured one does.
  */
 const PUBLISHED_IN_UNITS = 'published in units';
-
-/**
- * Entries the series-attribute table falls back to when rendering every one
- * would leave the result's fixed part no room for its notice inside the
- * response budget (see `rendersEverySeries`). The table
- * groups series sharing an attribute combination into one row, so WEO's 420
- * series of `*.NGDPD+NGDP_RPCH.A` render whole; only a key resolving to a
- * thousand or more (PI and ITG `*.*.*.M`) reaches the fallback. It renders the
- * first 20 entries and says where the rest are — and, a grouped row carrying the
- * same cells as the per-series row it replaced, costs no more than the 20-row
- * table did, beyond a reference-period cell on a result that publishes one.
- * A staged result lists at most STAGED_PREVIEW_SERIES entries, so only an
- * inline or canvas-off result reaches it.
- */
-const SERIES_METADATA_PREVIEW_ROWS = 20;
 
 /**
  * The preview a staged result carries, bounded by count rather than by the
@@ -135,9 +154,8 @@ function isNullPadding(obs: Observation): boolean {
 }
 
 /**
- * Largest `last_n_observations` accepted. N only selects — the response budget
- * and the canvas already bound what a call returns, and N past a series' length
- * returns the series whole — so this ceiling guards only against absurd input.
+ * Largest `last_n_observations` accepted. N past a series' length returns
+ * the series whole, so this ceiling guards only against absurd input.
  * The portal answers `lastNObservations` up to 2,147,483,646 (2^31 − 1 draws an
  * HTTP 403), so every accepted N can be forwarded.
  */
@@ -175,9 +193,6 @@ function lastNPerSeries(observations: Observation[], n: number): Observation[] {
   return selected.reverse();
 }
 
-/** Most nearby codes an `invalid_key_code` failure names per rejected code. */
-const MAX_CODE_SUGGESTIONS = 5;
-
 /** A key code missing from its position's codelist, as `invalid_key_code` reports it. */
 interface InvalidKeyCode {
   /** Another dimension whose codelist holds the code, when one does. */
@@ -187,40 +202,6 @@ interface InvalidKeyCode {
   /** One-based key position. */
   position: number;
   suggestions: string[];
-}
-
-/** The codelist spelling of `code`: an exact match first, then a case-insensitive one. */
-function resolveCode(code: string, codelist: readonly CodelistEntry[]): string | undefined {
-  const lower = code.toLowerCase();
-  return (
-    codelist.find((entry) => entry.id === code) ??
-    codelist.find((entry) => entry.id.toLowerCase() === lower)
-  )?.id;
-}
-
-/** True when `a` and `b` differ by at most one insertion, deletion, or substitution. */
-function withinOneEdit(a: string, b: string): boolean {
-  if (Math.abs(a.length - b.length) > 1) return false;
-  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
-  let i = 0;
-  while (i < shorter.length && shorter[i] === longer[i]) i++;
-  return shorter.length === longer.length
-    ? shorter.slice(i + 1) === longer.slice(i + 1)
-    : shorter.slice(i) === longer.slice(i + 1);
-}
-
-/**
- * Up to {@link MAX_CODE_SUGGESTIONS} codes nearest `code`, compared
- * case-insensitively in codelist order: the codes it is a prefix of (US → USA),
- * or failing those, the codes one edit away (USB → USA).
- */
-function nearestCodes(code: string, codelist: readonly CodelistEntry[]): string[] {
-  const lower = code.toLowerCase();
-  const ids = codelist.map((entry) => entry.id);
-  const prefixed = ids.filter((id) => id.toLowerCase().startsWith(lower));
-  const near =
-    prefixed.length > 0 ? prefixed : ids.filter((id) => withinOneEdit(lower, id.toLowerCase()));
-  return near.slice(0, MAX_CODE_SUGGESTIONS);
 }
 
 /** One rejected code as the error message names it, with its correction when there is one. */
@@ -242,20 +223,6 @@ function describeInvalidCode({
   return `position ${position} (${dimension}) '${code}' — ${detail}`;
 }
 
-/**
- * Longest dimension id or period label a notice quotes whole; a longer one is
- * cut to this many characters and an ellipsis. Upstream text has no length
- * bound of its own, and `format()` reserves room for the notice from a bound
- * that depends on this one (see `noticeCharsBound`).
- */
-const NOTICE_LABEL_CHARS = 40;
-
-/** Most + members one key position can hold: an array's maximum length. */
-const MAX_POSITION_MEMBERS = 2 ** 32 - 1;
-
-const clipNoticeLabel = (label: string) =>
-  label.length > NOTICE_LABEL_CHARS ? `${label.slice(0, NOTICE_LABEL_CHARS)}…` : label;
-
 /** Members dropped from one key position: how many were empty, how many repeated a code. */
 interface DroppedAtPosition {
   dimension: string;
@@ -272,7 +239,7 @@ function droppedMembersNotice(positions: DroppedAtPosition[], key: string): stri
       ...(empty > 0 ? [plural(empty, 'empty + member')] : []),
       ...(duplicate > 0 ? [plural(duplicate, 'duplicate + member')] : []),
     ];
-    return `position ${index + 1} (${clipNoticeLabel(dimension)}): ${counts.join(', ')}`;
+    return `position ${index + 1} (${dimension}): ${counts.join(', ')}`;
   });
   return `Dropped from the key before the query — ${entries.join('; ')}. Queried as ${key}.`;
 }
@@ -303,7 +270,7 @@ function describeDroppedMembers(
 /** The notice for observations whose period label the range filter could not read. */
 function unparseablePeriodNotice(count: number, samples: string[]): string {
   return (
-    `${count} observation(s) carry a period label this tool cannot parse (${samples.map(clipNoticeLabel).join(', ')}), ` +
+    `${count} observation(s) carry a period label this tool cannot parse (${samples.join(', ')}), ` +
     'so start_period/end_period were not applied to them and they are returned unfiltered.'
   );
 }
@@ -381,7 +348,7 @@ interface MissingSeries {
  *
  * A requested series is one cell of the product of each position's members,
  * a `*` position staying `*`. A cell is returned when an observation in
- * `returned` (the full result, never a budget-cut prefix) carries its code at
+ * `returned` (the full result before any staged preview) carries its code at
  * every literal position. Each returned series lands in exactly one cell, so
  * the total missing is the cell count less the returned cells, and walking the
  * cells in key order stops at the cap after visiting at most the returned cells
@@ -490,9 +457,11 @@ interface SeriesMetadata extends SeriesAttributes {
   series_key: string;
 }
 
-/** Domain result fields consumed by the formatter and response-budget measurement. */
+/** Domain result fields consumed by the formatter and automatic staging measurement. */
 interface QueryDatasetResult {
   canvas_id?: string;
+  code_labels: Array<z.infer<typeof codeLabelSchema>>;
+  codes_table_name?: string | undefined;
   dataflow_id: string;
   end_period?: string;
   key: string;
@@ -501,6 +470,7 @@ interface QueryDatasetResult {
   missing_series_count?: number;
   observation_count: number;
   observations: Observation[];
+  publication_date?: string | null | undefined;
   retrieval_guidance?: string;
   series_attributes: SeriesAttributes;
   /** Distinct series in the result, present only when a staged `series_metadata` is cut. */
@@ -546,79 +516,28 @@ function seriesAttributeTable(entries: SeriesMetadata[], withReferencePeriod: bo
   ];
 }
 
-/**
- * An upper bound on what the `notice` enrichment can add to `result`'s envelope:
- * its `structuredContent.notice` field and its `content[]` trailer block. Built
- * from the longest notice the handler can compose for this result — a
- * dropped-member entry for every key position, each naming a dimension id cut
- * to NOTICE_LABEL_CHARS and the widest member counts, then `result.key`; and,
- * when a period bound is set, the unparseable-label notice with the
- * observation count and three labels at the clip length — plus the JSON
- * escaping each quoted label could still add (six serialized characters, as in
- * `\u0000`, for each character kept).
- */
-function noticeCharsBound(result: QueryDatasetResult): number {
-  const label = 'x'.repeat(NOTICE_LABEL_CHARS + 1);
-  const positions = result.key.split('.').length;
-  const notices = [
-    droppedMembersNotice(
-      Array.from({ length: positions }, (_, index) => ({
-        dimension: label,
-        duplicate: MAX_POSITION_MEMBERS,
-        empty: MAX_POSITION_MEMBERS,
-        index,
-      })),
-      result.key,
-    ),
-  ];
-  let labels = positions;
-  if (result.start_period || result.end_period) {
-    notices.push(unparseablePeriodNotice(result.observation_count, [label, label, label]));
-    labels += 3;
-  }
-  const notice = notices.join(' ');
-  const escapes = 5 * NOTICE_LABEL_CHARS * labels;
-  return (
-    `,"notice":${JSON.stringify(notice)}`.length +
-    `,{"type":"text","text":${JSON.stringify(`\n\n> ${notice}`)}}`.length +
-    2 * escapes
-  );
-}
-
-/**
- * Whether the series-attribute table can list every entry: true when the
- * result's fixed part — everything but its observations, `missing_series` and
- * `unresolved_attributes` included — fits the response budget with the full
- * table rendered and room left for any notice. `format()` never sees the
- * `notice` enrichment, which the framework appends after it, so the room it
- * leaves is `noticeCharsBound`, an upper bound computed from the result alone:
- * the rendering measured against the budget is the one delivered, and a full
- * table chosen here still fits once the notice is added. Otherwise the
- * fallback renders, which costs no more than the 20-row table it replaced.
- */
-function rendersEverySeries(result: QueryDatasetResult): boolean {
-  const entries = result.series_metadata?.length ?? 0;
-  if (entries <= SERIES_METADATA_PREVIEW_ROWS) return true;
-  const fixedPart = { ...result, observations: [] };
-  const content = [{ type: 'text' as const, text: renderQueryDataset(fixedPart, true) }];
-  return (
-    JSON.stringify({ structuredContent: fixedPart, content }).length + noticeCharsBound(result) <=
-    RESPONSE_BUDGET_CHARS
-  );
-}
-
-/** Render the domain result identically for normal delivery and budget measurement. */
+/** Render the delivered series, observations, and labels. */
 function formatQueryDataset(result: QueryDatasetResult) {
-  return [{ type: 'text' as const, text: renderQueryDataset(result, rendersEverySeries(result)) }];
+  // A table cell cannot preserve literal line breaks or leading/trailing spaces.
+  const requiresJson = (value: string | null | undefined) =>
+    value != null && (/[\r\n\t]/.test(value) || value.trim() !== value);
+  if (
+    result.code_labels?.some(({ dimension, code }) => [dimension, code].some(requiresJson)) ||
+    result.observations.some(({ series_key, time_period, status, reference_period }) =>
+      [series_key, time_period, status, reference_period].some(requiresJson),
+    ) ||
+    [result.series_attributes, ...(result.series_metadata ?? [])].some(
+      ({ unit, scale, reference_period }) => [unit, scale, reference_period].some(requiresJson),
+    )
+  ) {
+    return [
+      { type: 'text' as const, text: `\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`` },
+    ];
+  }
+  return [{ type: 'text' as const, text: renderQueryDataset(result) }];
 }
 
-/**
- * The formatted text, with the series-attribute table listing every entry or,
- * when `everySeries` is false, the first SERIES_METADATA_PREVIEW_ROWS entries
- * and where the rest are: the staged table's rows, or a call over fewer series.
- * A staged list cut to its first entries counts against `series_count`.
- */
-function renderQueryDataset(result: QueryDatasetResult, everySeries: boolean): string {
+function renderQueryDataset(result: QueryDatasetResult): string {
   const lines: string[] = [];
   lines.push(`## IMF Data: ${result.dataflow_id} — \`${result.key}\``);
 
@@ -640,12 +559,8 @@ function renderQueryDataset(result: QueryDatasetResult, everySeries: boolean): s
 
   if (result.series_metadata) {
     const total = result.series_count ?? result.series_metadata.length;
-    const shown = everySeries
-      ? result.series_metadata
-      : result.series_metadata.slice(0, SERIES_METADATA_PREVIEW_ROWS);
-    const rest = result.staged
-      ? `the rest: imf_dataframe_query on table ${result.table_name}, whose rows carry each series' attributes`
-      : 'query fewer series per call for the rest';
+    const shown = result.series_metadata;
+    const rest = `the rest: imf_dataframe_query on table ${result.table_name}, whose rows carry each series' attributes`;
     lines.push(
       shown.length < total
         ? `\n**Series attributes** — ${shown.length} of ${total} series shown; ${rest}\n`
@@ -665,6 +580,20 @@ function renderQueryDataset(result: QueryDatasetResult, everySeries: boolean): s
     );
   } else if (primaryMeta) {
     lines.push(`**Series:** ${primaryMeta}`);
+  }
+
+  if (result.publication_date !== undefined) {
+    lines.push(`**WEO publication date:** ${result.publication_date ?? '—'}`);
+    const primary = weoMetadata(
+      result.series_attributes,
+      result.series_attributes.methodology_notes !== undefined,
+    );
+    const series = result.series_metadata?.map(({ series_key, ...attrs }) => ({
+      series_key,
+      ...weoMetadata(attrs, attrs.methodology_notes !== undefined),
+    }));
+    const values = series ? { series_attributes: primary, series_metadata: series } : primary;
+    lines.push('\n**WEO series metadata**\n', '```json', JSON.stringify(values, null, 2), '```');
   }
 
   lines.push(
@@ -700,7 +629,8 @@ function renderQueryDataset(result: QueryDatasetResult, everySeries: boolean): s
     lines.push(
       `\n> Full dataset staged on canvas${result.truncated ? '; inline observations are a preview' : '; every observation also fits inline'}.` +
         `\n> **Canvas ID:** \`${result.canvas_id}\`` +
-        `\n> **Table:** \`${result.table_name}\``,
+        `\n> **Table:** \`${result.table_name}\`` +
+        `\n> **Code table:** \`${result.codes_table_name}\``,
     );
   }
 
@@ -727,6 +657,17 @@ function renderQueryDataset(result: QueryDatasetResult, everySeries: boolean): s
     }
   }
 
+  if (result.code_labels?.some(({ name }) => requiresLiteralLabel(name))) {
+    lines.push(
+      `\n**Code labels**\n\n\`\`\`json\n${JSON.stringify({ code_labels: result.code_labels }, null, 2)}\n\`\`\``,
+    );
+  } else if (result.code_labels?.length) {
+    lines.push('\n| Dimension | Code | Name |', '|:----------|:-----|:-----|');
+    for (const { dimension, code, name } of result.code_labels) {
+      lines.push(`| ${tableCell(dimension)} | ${tableCell(code)} | ${tableCell(name)} |`);
+    }
+  }
+
   lines.push(`\n_${result.source}_`);
   if (result.retrieval_guidance) lines.push(`\n> ${result.retrieval_guidance}`);
 
@@ -748,33 +689,6 @@ function serializedResultChars(result: QueryDatasetResult, notice?: string): num
 }
 
 /**
- * The result carrying the longest observation prefix whose whole envelope fits
- * the response budget — or, when not even the empty prefix fits, the size of
- * that fixed part. Used only without DataCanvas; a staged result carries the
- * count-bounded `stagedPreview` instead. Observations arrive ordered by the
- * dates each period spans, earliest first, so a prefix is the earliest periods
- * across every series, and every row after it starts no earlier than the last
- * row in it. `build(count)` assembles the result carrying the first `count`
- * observations.
- */
-function fitToBudget(
-  build: (count: number) => QueryDatasetResult,
-  total: number,
-  notice: string | undefined,
-): { result: QueryDatasetResult } | { fixedChars: number } {
-  const fixedChars = serializedResultChars(build(0), notice);
-  if (fixedChars > RESPONSE_BUDGET_CHARS) return { fixedChars };
-  let lo = 0;
-  let hi = total;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (serializedResultChars(build(mid), notice) <= RESPONSE_BUDGET_CHARS) lo = mid;
-    else hi = mid - 1;
-  }
-  return { result: build(lo) };
-}
-
-/**
  * A staged result's inline observations (see STAGED_PREVIEW_SERIES): the first
  * STAGED_PREVIEW_OBSERVATIONS rows in result order, ending before the first row
  * of a series outside `listed`.
@@ -787,68 +701,6 @@ function stagedPreview(observations: Observation[], listed: ReadonlySet<string>)
   }
   return preview;
 }
-
-/**
- * Why an over-budget result was returned cut to the budget instead of staged:
- * no canvas is configured, or an auto-mode call found DataCanvas at its canvas
- * cap with no `canvas_id` to stage onto.
- */
-type Unstaged = 'canvas_off' | 'canvas_at_cap';
-
-/**
- * Guidance for a result cut to the budget without staging: where the prefix
- * ends, why the rest was not staged, and each way to reach it. Without a canvas
- * it names no dataframe tool, since none is registered, and points at enabling
- * one; at the cap it names the one reclaim path every caller has, a canvas_id
- * already held, and never says DataCanvas is off. Resuming from the last period
- * returns every row after the cut, since none starts before that period's first
- * date, and again each row already returned whose period overlaps it: that
- * period's own rows, and a coarser period around it (a quarter or year around
- * a month). When every row returned overlaps it, resuming returns these same
- * rows cut at the same place — one period across this many series overflows the
- * budget — so neither a resume, a window, nor last_n_observations is named, only
- * a narrower key and a canvas.
- */
-function inlineTruncationGuidance(shown: Observation[], total: number, unstaged: Unstaged): string {
-  const last = shown.at(-1)?.time_period;
-  const extent = last
-    ? `observations holds the first ${shown.length} of ${total} in time order, through time_period ${last}`
-    : `observations is empty: not even the first of ${total} fits the response budget`;
-  const head = `${extent}. ${unstaged === 'canvas_off' ? 'DataCanvas is not enabled' : 'DataCanvas is at its canvas cap'}, so the rest was not staged.`;
-  const lastSpan = last ? periodSpan(last) : null;
-  if (
-    lastSpan &&
-    shown.every(
-      (obs) => (periodSpan(obs.time_period)?.hi ?? Number.NEGATIVE_INFINITY) >= lastSpan.lo,
-    )
-  ) {
-    const stalled = `Every row returned overlaps time_period ${last}, so start_period ${last} would return these same rows: that one period across this many series does not fit the response budget`;
-    switch (unstaged) {
-      case 'canvas_off':
-        return `${head} ${stalled}. To reach it, narrow the key to fewer series, or run the server with CANVAS_PROVIDER_TYPE=duckdb to stage the full result.`;
-      case 'canvas_at_cap':
-        return `${head} ${stalled}. To reach it, pass a canvas_id you already hold to stage the full result there, or narrow the key to fewer series.`;
-    }
-  }
-  const resume = last
-    ? `set start_period to ${last} to continue from that period (rows already returned whose period overlaps it come back again), `
-    : '';
-  const narrow = `narrow the key to fewer series, ${resume}bound the window with start_period/end_period, `;
-  switch (unstaged) {
-    case 'canvas_off':
-      return `${head} To reach it, ${narrow}use last_n_observations for each series' latest values, or run the server with CANVAS_PROVIDER_TYPE=duckdb to stage the full result.`;
-    case 'canvas_at_cap':
-      return `${head} To reach it, pass a canvas_id you already hold to stage the full result there, ${narrow}or use last_n_observations for each series' latest values.`;
-  }
-}
-
-/**
- * The `response_too_large` hint when DataCanvas is at its canvas cap: the
- * contract's narrower key still works, and so does staging onto a canvas the
- * caller already holds, which a staged result's fixed preview always fits.
- */
-const AT_CAP_TOO_LARGE_HINT =
-  'DataCanvas is at its canvas cap, so the result could not be staged. Pass a canvas_id you already hold to stage it there, or narrow the dimension key to fewer series so the full series_metadata fits in one response.';
 
 export const imfQueryDataset = tool('imf_query_dataset', {
   description:
@@ -879,13 +731,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     'the cheap way to ask many countries for their latest figure. ' +
     'Values are in base units everywhere, staged canvas rows included: scale is the power of ten the IMF ' +
     'publishes a series in (value / 10^scale is the published figure), never a factor still to apply. ' +
-    'An inline response is held to 100,000 serialized characters. With DataCanvas enabled (CANVAS_PROVIDER_TYPE=duckdb), ' +
-    'a larger result (multi-country, long time range) spills to it and returns a preview, the attributes of its first 20 series ' +
-    'and at most 100 observations: call imf_dataframe_describe first to inspect ' +
-    'staged tables and columns, then imf_dataframe_query for SQL analysis. ' +
-    'Without DataCanvas, or with it at its canvas cap when an auto-mode call omits canvas_id, a larger result ' +
-    'returns its earliest observations with truncated=true, and retrieval_guidance names the last period returned ' +
-    'and how to narrow the query.',
+    'With DataCanvas enabled (CANVAS_PROVIDER_TYPE=duckdb), auto mode stages results over 100,000 serialized characters and previews the first 20 series and at most 100 observations. ' +
+    'Use imf_dataframe_describe before imf_dataframe_query for SQL analysis. Inline results are complete, including when auto mode reaches the canvas cap. ' +
+    'code_labels names the IMF codes in all inline series or the staged preview, and a staged lookup table holds the full dictionary.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -910,6 +758,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         'Dot-separated dimension codes in DSD keyPosition order. ' +
           'Call imf_get_database to get key_format and valid codes first. ' +
           'Use + to combine codes at one position (e.g. USA+GBR.NGDP_RPCH.A). ' +
+          'Whole series keys joined with + are folded when one key selects exactly those combinations. ' +
           'Use * to match every code at a position — *.NGDP_RPCH.A returns the ' +
           'indicator for all countries, and CAN.*.A every indicator for Canada. ' +
           'Every position needs a code or a *; an empty segment (USA..A) is rejected. ' +
@@ -934,6 +783,12 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         'end_period 2023 admits 2023-M12 and 2023-Q4. ' +
         'Observations after this period are excluded from the result.',
     ),
+    include_methodology_notes: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include the full published methodology notes for each WEO series (current and vintage editions). Omit to leave notes out.',
+      ),
     last_n_observations: blankAsUnsetNumber(
       z.number().int().min(1).max(MAX_LAST_N_OBSERVATIONS).optional(),
     ).describe(
@@ -949,7 +804,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         'At the canvas cap only a canvas_id you hold can stage; omitted there, auto mode returns the result inline and output_mode="canvas" fails as canvas_capacity_exhausted.',
     ),
     output_mode: blankAsUnset(z.enum(['auto', 'canvas']).default('auto')).describe(
-      'Result placement. auto returns an under-budget result inline and spills only when needed. ' +
+      'Result placement. auto stages results over the placement threshold when DataCanvas has room; otherwise returns the complete result inline. ' +
         'canvas explicitly stages the full result, using canvas_id when supplied or allocating a fresh canvas.',
     ),
   }),
@@ -1023,10 +878,23 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           .describe('A single time-series observation.'),
       )
       .describe(
-        'Inline observations, ordered by the dates each period spans, earliest first: by first date, and on the same first date the shorter period first (2023-M01, 2023-Q1, 2023-S1, 2023). When truncated=true this is a prefix of that order — on a staged result at most the first 100 rows, ending before the first row of a series series_metadata does not list; without DataCanvas the longest prefix that fits the response budget. observation_count remains the full count.',
+        'Inline observations, ordered by the dates each period spans, earliest first: by first date, and on the same first date the shorter period first (2023-M01, 2023-Q1, 2023-S1, 2023). When truncated=true this is a prefix of that order — on a staged result at most the first 100 rows, ending before the first row of a series series_metadata does not list. Inline results always include all selected observations. observation_count remains the full count.',
+      ),
+    code_labels: z
+      .array(codeLabelSchema)
+      .describe(
+        'Labels for every distinct dimension/code pair in the selected series, or the preview series when staged.',
+      ),
+    publication_date: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        'IMF publication date for a WEO edition. Null when unknown. Omitted for other dataflows.',
       ),
     series_attributes: z
       .object({
+        ...weoFields,
         unit: z
           .string()
           .nullable()
@@ -1060,6 +928,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       .array(
         z
           .object({
+            ...weoFields,
             series_key: z
               .string()
               .describe('Series these attributes belong to, matching observations[].series_key.'),
@@ -1109,7 +978,14 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     unresolved_attributes: z
       .object({
         concepts: z
-          .array(z.enum(['unit', 'scale', 'decimals']))
+          .array(
+            z.enum([
+              'unit',
+              'scale',
+              'decimals',
+              ...(Object.keys(WEO_GROUP_ATTRIBUTES) as (keyof typeof WEO_GROUP_ATTRIBUTES)[]),
+            ]),
+          )
           .describe('Attributes the recovery request failed to bring back, e.g. ["unit"].'),
         series_count: z
           .number()
@@ -1122,7 +998,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       })
       .optional()
       .describe(
-        'Present only when a + key on the dimension an attribute is grouped by made the portal leave unit, scale, or decimals out, ' +
+        'Present only when a + key on the dimension an attribute is grouped by left coded or WEO series attributes unresolved, ' +
           'and the extra request that recovers them failed. A listed attribute that is null is then unknown, not unpublished. ' +
           'Absent when that request found no value — the dataflow publishes none — or was not needed.',
       ),
@@ -1174,8 +1050,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     truncated: z
       .boolean()
       .describe(
-        'True only when observations is an incomplete preview of observation_count. A staged result is truncated=true when it holds more than 100 observations or more than 20 series, ' +
-          'and staged=false and truncated=true when the full result exceeds the response budget and was not staged: DataCanvas is not enabled, or an auto-mode call without canvas_id found it at its canvas cap.',
+        'True when the staged preview omits observations. Inline results always return the full selection.',
       ),
     canvas_id: z
       .string()
@@ -1189,13 +1064,17 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       .describe(
         'DuckDB table name on the canvas — present when staged=true; reference in SQL via FROM <table_name>.',
       ),
+    codes_table_name: z
+      .string()
+      .optional()
+      .describe(
+        'The staged lookup table holding dimension, code and name for every series in table_name.',
+      ),
     retrieval_guidance: z
       .string()
       .optional()
       .describe(
-        'Present on every staged result, where it names the imf_dataframe_describe-before-imf_dataframe_query retrieval workflow ' +
-          "and, when series_metadata is cut, the SELECT DISTINCT query that returns every series' attributes, " +
-          'and on a result truncated without staging, where it says why (DataCanvas is not enabled, or at its canvas cap) and names the last time_period returned and how to reach the rest.',
+        'Present when staged. Names the dataframe tools, label lookup join, and how to retrieve the full series attributes when the preview omits series.',
       ),
     source: z
       .string()
@@ -1330,15 +1209,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       retryable: true,
       severity: 'warning',
       recovery:
-        'Pass a canvas_id you already hold to stage the result on it, or use output_mode="auto" to receive the result inline, cut to the response budget when it does not fit.',
-    },
-    {
-      reason: 'response_too_large',
-      code: JsonRpcErrorCode.SerializationError,
-      when: 'The result is not staged — DataCanvas is not enabled, or an auto-mode call without canvas_id found it at its canvas cap — and its fixed part, the full series_metadata, exceeds the response budget before any observation can be included; a staged result never fails this way',
-      severity: 'warning',
-      recovery:
-        'Narrow the dimension key to fewer series so the full series_metadata fits in one response.',
+        'Pass a canvas_id you already hold to stage the result on it, or use output_mode="auto" to receive the complete result inline.',
     },
     {
       reason: 'dataflow_list_unavailable',
@@ -1467,7 +1338,31 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * its URL-length limit, and a position whose members were all blank is left
      * empty so it fails as one. Every check below sees the key that is sent.
      */
-    const sentMembers = input.key
+    const originalSegments = input.key.split('.');
+    const expectedDims = structure.dimensions.length;
+    const whole =
+      originalSegments.length !== expectedDims
+        ? foldWholeKeys(input.key, structure.dimensions)
+        : undefined;
+    if (whole && whole.kind !== 'exact') {
+      const detail =
+        whole.kind === 'broader'
+          ? `combining their positions would select ${whole.additional} additional combinations`
+          : 'a wildcard shares a position with a literal code across the keys';
+      throw ctx.fail(
+        'key_dimension_mismatch',
+        `The input joins whole series keys with +; ${detail}.`,
+        {
+          keySegments: originalSegments.length,
+          expectedDimensions: expectedDims,
+          keyFormat: structure.keyFormat,
+          recovery: {
+            hint: 'Send the whole series keys in separate calls, or group only keys that form an exact grid.',
+          },
+        },
+      );
+    }
+    const sentMembers = (whole?.key ?? input.key)
       .split('.')
       .map((segment) => segment.split('+').map((member) => member.trim()));
     const keySegments = sentMembers.map((members) =>
@@ -1480,7 +1375,6 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         .join(', ');
 
     // Validate key dimension count
-    const expectedDims = structure.dimensions.length;
     if (expectedDims > 0 && keySegments.length !== expectedDims) {
       throw ctx.fail(
         'key_dimension_mismatch',
@@ -1596,10 +1490,11 @@ export const imfQueryDataset = tool('imf_query_dataset', {
 
     /**
      * Every notice the response carries, composed into the one `notice` slot in
-     * the order they arise. The composed text is what `serializedResultChars`
-     * and `fitToBudget` measure below, and `noticeCharsBound` bounds.
+     * the order they arise. The composed text counts toward automatic placement.
      */
     const notices: string[] = [];
+    if (whole)
+      notices.push(`Queried as ${key}, which selects the same series as the joined whole keys.`);
     const droppedNotice = describeDroppedMembers(
       sentMembers,
       keyMembers,
@@ -1644,6 +1539,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           ctx,
           ctx.signal,
           lastNObservations,
+          ...(input.include_methodology_notes ? ([true] as const) : []),
         )
         .catch((err: unknown) => {
           if (err instanceof McpError && err.data?.reason === 'key_too_long') throw keyTooLong();
@@ -1829,10 +1725,23 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * The flat fallback covers a series the upstream payload described no
      * attributes for.
      */
-    const attributesFor = (seriesKey: string): SeriesAttributes =>
-      queryResult.seriesAttributesByKey[seriesKey] ?? queryResult.seriesAttributes;
-
+    const weo = queryResult.publicationDate !== undefined;
+    const includeNotes = input.include_methodology_notes === true;
     const seriesKeys = [...new Set(selectedObservations.map((obs) => obs.series_key))];
+    const weoAttributesBySeries = new Map<string, SeriesAttributes>();
+    const attributesFor = (seriesKey: string): SeriesAttributes => {
+      const own = queryResult.seriesAttributesByKey[seriesKey];
+      if (!weo) return own ?? queryResult.seriesAttributes;
+      const known = weoAttributesBySeries.get(seriesKey);
+      if (known) return known;
+      const attributes = {
+        ...(own ?? { unit: null, scale: null, decimals: null }),
+        ...weoMetadata(own, includeNotes),
+      };
+      weoAttributesBySeries.set(seriesKey, attributes);
+      return attributes;
+    };
+
     // One series needs no per-series list — series_attributes already describes it.
     const seriesMetadata =
       seriesKeys.length > 1
@@ -1840,12 +1749,10 @@ export const imfQueryDataset = tool('imf_query_dataset', {
             const attrs = attributesFor(seriesKey);
             return {
               series_key: seriesKey,
+              ...(weo ? weoMetadata(attrs, includeNotes) : {}),
               unit: attrs.unit,
               scale: attrs.scale,
               decimals: attrs.decimals,
-              // Present only when published: every response carries this list
-              // in its fixed part, where an always-present null would cost
-              // PI's and ITG's thousand-series keys their place in the budget.
               ...(attrs.reference_period != null
                 ? { reference_period: attrs.reference_period }
                 : {}),
@@ -1869,8 +1776,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
 
     /**
      * Requested series the portal left out of a + key's response, named over
-     * the full result — the inline prefix below may be cut to the budget, and a
-     * series it leaves out is still returned.
+     * the full result before choosing its inline or staged placement.
      */
     const missing = findMissingSeries(keyMembers, filteredObservations, nonPaddingObservations);
 
@@ -1910,6 +1816,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       ...(input.end_period ? { end_period: input.end_period } : {}),
       ...(lastN !== undefined ? { last_n_observations: lastN } : {}),
       series_attributes: seriesAttributes,
+      ...(queryResult.publicationDate !== undefined
+        ? { publication_date: queryResult.publicationDate }
+        : {}),
       ...(seriesMetadata ? { series_metadata: seriesMetadata } : {}),
       ...(unresolvedAttributes ? { unresolved_attributes: unresolvedAttributes } : {}),
       ...(missing ? { missing_series: missing.listed, missing_series_count: missing.count } : {}),
@@ -1917,8 +1826,10 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       source,
     };
 
+    const codeLabels = seriesCodeLabels(seriesKeys, structure.dimensions);
     const inlineResult = {
       ...base,
+      code_labels: codeLabels,
       observations: selectedObservations,
       staged: false,
       truncated: false,
@@ -1933,54 +1844,12 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         'output_mode="canvas" requires DataCanvas, but no canvas provider is configured',
       );
     }
-    if (!explicit && serializedResultChars(inlineResult, notice) <= RESPONSE_BUDGET_CHARS) {
+    if (
+      !canvas ||
+      (!explicit && serializedResultChars(inlineResult, notice) <= AUTO_STAGE_THRESHOLD_CHARS)
+    ) {
       return inlineResult;
     }
-
-    /**
-     * An over-budget result that is not staged is cut to the budget, keeping
-     * its full series inventory: a key whose metadata alone overflows fails
-     * rather than dropping it, since no table holds it. `capacity` is the
-     * refusal an auto-mode call met at the canvas cap; without it, no canvas
-     * is configured.
-     */
-    const cutToBudget = (capacity?: McpError) => {
-      const unstaged: Unstaged = capacity ? 'canvas_at_cap' : 'canvas_off';
-      const fitted = fitToBudget(
-        (count) => {
-          const observations = selectedObservations.slice(0, count);
-          return {
-            ...base,
-            observations,
-            staged: false,
-            truncated: count < selectedObservations.length,
-            retrieval_guidance: inlineTruncationGuidance(
-              observations,
-              selectedObservations.length,
-              unstaged,
-            ),
-          };
-        },
-        selectedObservations.length,
-        notice,
-      );
-      if ('fixedChars' in fitted) {
-        throw ctx.fail(
-          'response_too_large',
-          `The result's full series metadata requires ${fitted.fixedChars} serialized characters before any observation (budget ${RESPONSE_BUDGET_CHARS}).`,
-          {
-            seriesCount: seriesKeys.length,
-            serializedChars: fitted.fixedChars,
-            budgetChars: RESPONSE_BUDGET_CHARS,
-            ...(capacity ? { recovery: { hint: AT_CAP_TOO_LARGE_HINT } } : {}),
-          },
-          capacity ? { cause: capacity } : undefined,
-        );
-      }
-      return fitted.result;
-    };
-
-    if (!canvas) return cutToBudget();
 
     /**
      * A staged result carries a preview bounded by count (STAGED_PREVIEW_SERIES).
@@ -2018,20 +1887,31 @@ export const imfQueryDataset = tool('imf_query_dataset', {
        * so the result is served the way a canvas-off one is. Nothing else
        * records the cap once the refusal is answered here.
        */
-      ctx.log.warning(
-        'DataCanvas is at its canvas cap; the over-budget result was returned inline, cut to the response budget',
-        { dataflowId, key, cap: err.data?.cap, activeCount: err.data?.activeCount },
-      );
-      return cutToBudget(err);
+      ctx.log.warning('DataCanvas is at its canvas cap; the complete result was returned inline', {
+        dataflowId,
+        key,
+        cap: err.data?.cap,
+        activeCount: err.data?.activeCount,
+      });
+      return inlineResult;
     }
     const tableName = `imf_${idGenerator.generateRandomString(8, TABLE_NAME_CHARS)}`;
     const listCut = seriesKeys.length > STAGED_PREVIEW_SERIES;
-    const preview = stagedPreview(
-      selectedObservations,
-      new Set(seriesKeys.slice(0, STAGED_PREVIEW_SERIES)),
-    );
-    const stageGuidance =
-      'The complete result is staged on DataCanvas. Call imf_dataframe_describe with canvas_id first to inspect tables and columns, then call imf_dataframe_query with canvas_id and SQL against table_name.';
+    const previewKeys = seriesKeys.slice(0, STAGED_PREVIEW_SERIES);
+    const preview = stagedPreview(selectedObservations, new Set(previewKeys));
+    const codesTableName = `${tableName}_codes`;
+    const weoColumns = weo
+      ? ['publication_date', ...Object.keys(weoMetadata(undefined, includeNotes))]
+      : [];
+    const sqlAttributes = [
+      'series_key',
+      'unit',
+      'scale',
+      'decimals',
+      'series_reference_period',
+      ...weoColumns,
+    ].join(', ');
+    const stageGuidance = `The complete result is staged on DataCanvas. Call imf_dataframe_describe with canvas_id first to inspect tables and columns, then call imf_dataframe_query with canvas_id and SQL against table_name. Join ${codesTableName} on dimension and code using split_part(series_key, '.', position), where position is the one-based dimension position in key_format.`;
 
     /**
      * Column types are declared, not sniffed. Left to the framework, a column is
@@ -2051,6 +1931,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       { name: 'decimals', type: 'INTEGER' },
       { name: 'series_reference_period', type: 'VARCHAR' },
       { name: 'reference_period', type: 'VARCHAR' },
+      ...weoColumns.map((name) => ({ name, type: 'VARCHAR' as const })),
     ];
     const rows = selectedObservations.map((obs) => {
       const attrs = attributesFor(obs.series_key);
@@ -2065,9 +1946,37 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         decimals: attrs.decimals,
         series_reference_period: attrs.reference_period ?? null,
         reference_period: obs.reference_period ?? null,
+        ...(weo
+          ? {
+              publication_date: queryResult.publicationDate ?? null,
+              ...weoMetadata(attrs, includeNotes),
+            }
+          : {}),
       };
     });
-    await instance.registerTable(tableName, rows, { schema, signal: ctx.signal });
+    const labelSchema: ColumnSchema[] = [
+      { name: 'dimension', type: 'VARCHAR' },
+      { name: 'code', type: 'VARCHAR' },
+      { name: 'name', type: 'VARCHAR' },
+    ];
+    const registered: string[] = [];
+    try {
+      await instance.registerTable(tableName, rows, { schema, signal: ctx.signal });
+      registered.push(tableName);
+      await instance.registerTable(codesTableName, codeLabels, {
+        schema: labelSchema,
+        signal: ctx.signal,
+      });
+      registered.push(codesTableName);
+      ctx.signal.throwIfAborted();
+    } catch (err) {
+      // The provider rolls back a failed registration; reclaim each committed table.
+      const cleanup = await Promise.allSettled(registered.map((name) => instance.drop(name)));
+      if (cleanup.some((result) => result.status === 'rejected')) {
+        ctx.log.warning('Could not remove every table after failed IMF staging', { tableName });
+      }
+      throw err;
+    }
 
     return {
       ...base,
@@ -2076,13 +1985,17 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         : {}),
       ...(listCut ? { series_count: seriesKeys.length } : {}),
       observations: preview,
+      code_labels: listCut ? seriesCodeLabels(previewKeys, structure.dimensions) : codeLabels,
       staged: true,
       truncated: preview.length < selectedObservations.length,
       canvas_id: instance.canvasId,
       table_name: tableName,
+      codes_table_name: codesTableName,
       retrieval_guidance: listCut
-        ? `${stageGuidance} series_metadata lists the first ${STAGED_PREVIEW_SERIES} of ${seriesKeys.length} series, and observations stops before the first row of any other; SELECT DISTINCT series_key, unit, scale, decimals, series_reference_period FROM ${tableName} ORDER BY series_key returns the attributes of all ${seriesKeys.length}.`
-        : stageGuidance,
+        ? `${stageGuidance} series_metadata lists the first ${STAGED_PREVIEW_SERIES} of ${seriesKeys.length} series, and observations stops before the first row of any other; SELECT DISTINCT ${sqlAttributes} FROM ${tableName} ORDER BY series_key returns the attributes of all ${seriesKeys.length}.`
+        : weo
+          ? `${stageGuidance} SELECT DISTINCT ${sqlAttributes} FROM ${tableName} ORDER BY series_key returns the metadata for each series.`
+          : stageGuidance,
     } satisfies QueryDatasetResult;
   },
 

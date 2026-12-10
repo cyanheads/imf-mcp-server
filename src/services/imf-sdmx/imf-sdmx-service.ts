@@ -35,8 +35,10 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { normalizeHierarchy, normalizeHierarchyParents } from './imf-hierarchy.js';
 import { constraintTimeRange, sortByPeriod } from './time-period.js';
 import type {
+  ArtefactRef,
   AvailabilityDimension,
   AvailabilityResult,
   CodelistEntry,
@@ -57,6 +59,12 @@ import type {
   SeriesAttributes,
   UnresolvedGroupAttributes,
 } from './types.js';
+import {
+  isWeoDataflow,
+  readWeoText,
+  WEO_GROUP_ATTRIBUTES,
+  type WeoGroupAttribute,
+} from './weo-attributes.js';
 
 const DATAFLOWS_CACHE_TTL = 3600; // 1 hour
 const DSD_CACHE_TTL = 86_400; // 24 hours
@@ -258,6 +266,7 @@ const SERIES_ATTRIBUTE_ALIASES = {
   unit: ['UNIT', 'UNIT_MEASURE'],
   scale: ['SCALE', 'UNIT_MULT'],
   decimals: ['DECIMALS_DISPLAYED', 'DECIMALS', 'DECIMAL_DISPLAYED'],
+  ...WEO_GROUP_ATTRIBUTES,
 } as const satisfies Record<GroupedSeriesAttribute, readonly string[]>;
 
 /**
@@ -360,14 +369,12 @@ function dimensionGroupSlots(
  * no per-series work at all.
  */
 function buildDimensionGroupLookup(
-  groupAttributes: Record<string, Array<string | number | null>> | undefined,
-):
-  | ((slots: number[], seriesKeyParts: string[]) => Array<string | number | null> | undefined)
-  | undefined {
+  groupAttributes: Record<string, unknown[]> | undefined,
+): ((slots: number[], seriesKeyParts: string[]) => unknown[] | undefined) | undefined {
   const entries = Object.entries(groupAttributes ?? {});
   if (entries.length === 0) return;
 
-  const buckets = new Map<string, Map<string, Array<string | number | null>>>();
+  const buckets = new Map<string, Map<string, unknown[]>>();
   for (const [groupKey, values] of entries) {
     const slots = groupKey.split(':');
     const constrained: number[] = [];
@@ -443,6 +450,7 @@ interface GroupProbeOutcome {
 
 /** Every decoded concept, typed so a lookup over the alias table stays exhaustive. */
 const SERIES_ATTRIBUTE_CONCEPTS = Object.keys(SERIES_ATTRIBUTE_ALIASES) as GroupedSeriesAttribute[];
+const CODED_GROUP_CONCEPTS = ['unit', 'scale', 'decimals'] as const;
 
 /**
  * One attribute cell as the code it carries: a coded cell is a JSON number
@@ -489,10 +497,35 @@ function toDecimals(value: string | null): number | null {
 function suppressedGroupConcepts(structure: SdmxStructure | undefined): GroupedSeriesAttribute[] {
   const defs = structure?.attributes?.dimensionGroup ?? [];
   if (defs.length === 0) return [];
-  return SERIES_ATTRIBUTE_CONCEPTS.filter((concept) => {
+  return CODED_GROUP_CONCEPTS.filter((concept) => {
     const def = defs[findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept])];
     if (!def?.relationship?.dimensions?.length) return false;
     return (def.values?.length ?? 0) === 0;
+  });
+}
+
+/** Literal WEO cells have no code list, even when present. Inspect the rows that apply. */
+function suppressedWeoGroupConcepts(
+  dataset: NonNullable<NonNullable<SdmxDataResponse['data']>['dataSets']>[number] | undefined,
+  structure: SdmxStructure | undefined,
+  key: string,
+  includeNotes: boolean,
+): GroupedSeriesAttribute[] {
+  const defs = structure?.attributes?.dimensionGroup ?? [];
+  const dimensionIds = structure?.dimensions?.series?.map(({ id }) => id) ?? [];
+  const lookup = buildDimensionGroupLookup(dataset?.dimensionGroupAttributes);
+  const seriesKeys = Object.keys(dataset?.series ?? {});
+  return SERIES_ATTRIBUTE_CONCEPTS.filter((concept) => {
+    if (!Object.hasOwn(WEO_GROUP_ATTRIBUTES, concept)) return false;
+    if (concept === 'methodology_notes' && !includeNotes) return false;
+    if (!plusOnGroupDimension(key, structure, [concept])) return false;
+    const index = findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept]);
+    const slots = dimensionGroupSlots(defs[index], dimensionIds);
+    if (!slots || slots.some((slot) => slot < 0)) return false;
+    return seriesKeys.some((seriesKey) => {
+      const row = lookup?.(slots, seriesKey.split(':'));
+      return readWeoText(row?.[index]) === null;
+    });
   });
 }
 
@@ -595,12 +628,6 @@ function widenedProbeKey(
 }
 
 /** An SDMX artefact reference: the agency / id / version triple a URN encodes. */
-interface ArtefactRef {
-  agencyId: string;
-  id: string;
-  version: string;
-}
-
 /** Every SDMX URN ends `<Class>=AGENCY:ID(VERSION)`. */
 const ARTEFACT_URN = /([A-Za-z]+)=([^:]+):([^(]+)\(([^)]+)\)/;
 
@@ -689,8 +716,9 @@ export class ImfSdmxService {
     operation: string,
     signal: AbortSignal | undefined,
     read: (signal: AbortSignal, timeoutMs: number) => Promise<T>,
+    maxBudgetMs = CALL_BUDGET_MS,
   ): Promise<T> {
-    const deadlineMs = this.remainingBudgetMs(ctx);
+    const deadlineMs = Math.min(this.remainingBudgetMs(ctx), maxBudgetMs);
     if (deadlineMs === 0) return Promise.reject(callBudgetSpent());
     return withRetry(
       ({ signal: attemptSignal, remainingMs }) =>
@@ -836,6 +864,63 @@ export class ImfSdmxService {
   // Data structure (DSD + codelists)
   // ---------------------------------------------------------------------------
 
+  /** Fetch and cache the hierarchy stubs associated with one resolved codelist version. */
+  async fetchHierarchyParents(ref: ArtefactRef, ctx: Context, budgetMs?: number) {
+    const key = `imf/hierarchy-parents/${ref.agencyId}/${ref.id}/${ref.version}`;
+    const cached = await ctx.state.get<ReturnType<typeof normalizeHierarchyParents>>(key);
+    if (cached) return cached;
+    const raw = await this.readHierarchyStructure(
+      'codelist',
+      ref,
+      'references=parents&detail=referencestubs',
+      ctx,
+      budgetMs,
+    );
+    const parents = normalizeHierarchyParents(raw, ref);
+    await ctx.state.set(key, parents, { ttl: DSD_CACHE_TTL });
+    return parents;
+  }
+
+  /** Fetch one exact hierarchy with the codelists it references for node labels. */
+  async fetchHierarchy(ref: ArtefactRef, ctx: Context) {
+    const key = `imf/hierarchy/${ref.agencyId}/${ref.id}/${ref.version}`;
+    const cached = await ctx.state.get<ReturnType<typeof normalizeHierarchy>>(key);
+    if (cached) return cached;
+    const raw = await this.readHierarchyStructure('hierarchy', ref, 'references=children', ctx);
+    const hierarchy = normalizeHierarchy(raw, ref);
+    await ctx.state.set(key, hierarchy, { ttl: DSD_CACHE_TTL });
+    return hierarchy;
+  }
+
+  private async readHierarchyStructure(
+    kind: 'codelist' | 'hierarchy',
+    ref: ArtefactRef,
+    query: string,
+    ctx: Context,
+    budgetMs?: number,
+  ) {
+    const identity = [ref.agencyId, ref.id, ref.version].map(encodeURIComponent).join('/');
+    const text = await this.readWithRetry(
+      ctx,
+      'ImfSdmxService.readHierarchyStructure',
+      ctx.signal,
+      async (signal, timeoutMs) => {
+        const response = await fetchWithTimeout(
+          `${this.baseUrl}/structure/${kind}/${identity}?${query}`,
+          timeoutMs,
+          ctx,
+          {
+            headers: { Accept: 'application/json' },
+            signal,
+          },
+        );
+        return response.text();
+      },
+      budgetMs,
+    );
+    return this.parseJson<unknown>(text, kind);
+  }
+
   /** Fetch DSD with all codelists for a dataflow, with 24-hour caching. */
   async fetchDataStructure(
     agencyId: string,
@@ -843,7 +928,7 @@ export class ImfSdmxService {
     version: string,
     ctx: Context,
   ): Promise<DataflowStructure | undefined> {
-    const cacheKey = `imf/dsd/${agencyId}/${dsdId}/${version}`;
+    const cacheKey = `imf/dsd/v2/${agencyId}/${dsdId}/${version}`;
     const cached = await ctx.state.get<DataflowStructure>(cacheKey);
     if (cached) {
       ctx.log.debug('DSD served from cache', { dsdId });
@@ -971,7 +1056,7 @@ export class ImfSdmxService {
     version: string,
     ctx: Context,
   ): Promise<DataflowStructure | undefined> {
-    const cacheKey = `imf/dsd-fb/${agencyId}/${dataflowId}/${version}`;
+    const cacheKey = `imf/dsd-fb/v2/${agencyId}/${dataflowId}/${version}`;
     const cached = await ctx.state.get<DataflowStructure>(cacheKey);
     if (cached) return cached;
 
@@ -1017,8 +1102,11 @@ export class ImfSdmxService {
     ctx: Context,
     signal?: AbortSignal,
     lastNObservations?: number,
+    includeMethodologyNotes = false,
   ): Promise<DataQueryResult> {
     const queryParams = new URLSearchParams();
+    const weo = isWeoDataflow(agencyId, dataflowId);
+    if (weo) queryParams.set('attributes', 'all');
     if (startPeriod) queryParams.set('startPeriod', startPeriod);
     if (endPeriod) queryParams.set('endPeriod', endPeriod);
     if (lastNObservations !== undefined) {
@@ -1054,10 +1142,21 @@ export class ImfSdmxService {
       key,
       ctx,
       effectiveSignal,
+      weo,
+      includeMethodologyNotes,
     );
 
     return {
-      ...this.decodeObservations(raw, dataflowId, key, startPeriod, endPeriod, probe.overlay),
+      ...this.decodeObservations(
+        raw,
+        dataflowId,
+        key,
+        startPeriod,
+        endPeriod,
+        probe.overlay,
+        weo,
+        includeMethodologyNotes,
+      ),
       ...(probe.unresolved ? { unresolvedAttributes: probe.unresolved } : {}),
     };
   }
@@ -1102,18 +1201,26 @@ export class ImfSdmxService {
     version: string,
     key: string,
     ctx: Context,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    weo: boolean,
+    includeMethodologyNotes: boolean,
   ): Promise<GroupProbeOutcome> {
     if (key.includes('*')) return {};
 
-    const dataStructure = raw.data?.structures?.[0];
-    const concepts = suppressedGroupConcepts(dataStructure);
+    const dataset = raw.data?.dataSets?.[0];
+    const dataStructure = raw.data?.structures?.[dataset?.structure ?? 0];
+    const codedConcepts = suppressedGroupConcepts(dataStructure);
+    const concepts = plusOnGroupDimension(key, dataStructure, codedConcepts) ? codedConcepts : [];
+    if (weo && key.includes('+')) {
+      concepts.push(
+        ...suppressedWeoGroupConcepts(dataset, dataStructure, key, includeMethodologyNotes),
+      );
+    }
     if (concepts.length === 0) return {};
-    if (!plusOnGroupDimension(key, dataStructure, concepts)) return {};
     // Last, because it is the only guard that walks the payload: a wide + key
     // resolves to thousands of series, and the cheap tests above have already
     // rejected every response shape but the one this can repair.
-    if (Object.keys(raw.data?.dataSets?.[0]?.series ?? {}).length === 0) return {};
+    if (Object.keys(dataset?.series ?? {}).length === 0) return {};
 
     let widened: ReturnType<typeof widenedProbeKey>;
     try {
@@ -1184,9 +1291,10 @@ export class ImfSdmxService {
     raw: SdmxDataResponse,
     concepts: GroupedSeriesAttribute[],
   ): DimensionGroupOverlay | undefined {
-    const structure = raw.data?.structures?.[0];
+    const dataset = raw.data?.dataSets?.[0];
+    const structure = raw.data?.structures?.[dataset?.structure ?? 0];
     const defs = structure?.attributes?.dimensionGroup ?? [];
-    const rows = Object.entries(raw.data?.dataSets?.[0]?.dimensionGroupAttributes ?? {});
+    const rows = Object.entries(dataset?.dimensionGroupAttributes ?? {});
     if (defs.length === 0 || rows.length === 0) return;
 
     const seriesDims = structure?.dimensions?.series ?? [];
@@ -1207,7 +1315,9 @@ export class ImfSdmxService {
         if (constrained.length !== slots.length) continue;
         if (constrained.some((slot, index) => slot !== slots[index])) continue;
 
-        const value = this.resolveAttrValue(attrIdx, row, defs);
+        const value = Object.hasOwn(WEO_GROUP_ATTRIBUTES, concept)
+          ? readWeoText(row[attrIdx])
+          : this.resolveAttrValue(attrIdx, row, defs);
         if (value == null) continue;
 
         const codes = slots.map((slot) => {
@@ -1449,17 +1559,23 @@ export class ImfSdmxService {
     const codelists = raw.data?.codelists ?? [];
     const dataflows = raw.data?.dataflows ?? [];
 
-    // Build a codelist map: id → entries
-    const clMap = new Map<string, CodelistEntry[]>();
+    const clMap = new Map<string, { entries: CodelistEntry[]; ref?: ArtefactRef }>();
     for (const cl of codelists) {
       const entries: CodelistEntry[] = (cl.codes ?? []).map((c) => ({
         id: c.id,
         name: c.names?.en ?? c.id,
+        ...(c.names?.en === undefined ? { nameIsFallback: true as const } : {}),
       }));
-      clMap.set(cl.id, entries);
+      const codelist = {
+        entries,
+        ...(cl.agencyID && cl.version
+          ? { ref: { id: cl.id, agencyId: cl.agencyID, version: cl.version } }
+          : {}),
+      };
+      clMap.set(cl.id, codelist);
       if (cl.agencyID) {
-        clMap.set(`${cl.agencyID}:${cl.id}`, entries);
-        clMap.set(`${cl.agencyID}:${cl.id}:${cl.version ?? '1.0'}`, entries);
+        clMap.set(`${cl.agencyID}:${cl.id}`, codelist);
+        clMap.set(`${cl.agencyID}:${cl.id}:${cl.version ?? '1.0'}`, codelist);
       }
     }
 
@@ -1479,7 +1595,7 @@ export class ImfSdmxService {
     }
 
     /** Resolve a Codelist URN against the shipped codelists, widening the key on each miss. */
-    const codelistFromUrn = (urn: string | undefined): CodelistEntry[] | undefined => {
+    const codelistFromUrn = (urn: string | undefined) => {
       if (!urn) return;
       const ref = parseArtefactUrn(urn, 'Codelist');
       if (!ref) return;
@@ -1492,7 +1608,7 @@ export class ImfSdmxService {
         ref.id,
       ]) {
         const found = clMap.get(key);
-        if (found && found.length > 0) return found;
+        if (found?.entries.length) return found;
       }
       return;
     };
@@ -1547,10 +1663,9 @@ export class ImfSdmxService {
        */
       let codelist =
         codelistFromUrn(d.localRepresentation?.enumeration) ??
-        codelistFromUrn(concept?.coreRepresentation?.enumeration) ??
-        [];
+        codelistFromUrn(concept?.coreRepresentation?.enumeration);
 
-      if (codelist.length === 0) {
+      if (!codelist) {
         // Some shared codelists key off the concept rather than the dimension id
         // (FREQUENCY dim → CL_FREQ codelist), so both tokens are tried.
         const nameTokens = [
@@ -1572,7 +1687,7 @@ export class ImfSdmxService {
         }
         for (const k of conventionKeys) {
           const found = clMap.get(k);
-          if (found && found.length > 0) {
+          if (found?.entries.length) {
             codelist = found;
             break;
           }
@@ -1583,7 +1698,8 @@ export class ImfSdmxService {
         id: dimId,
         name: concept?.names?.en ?? dimId,
         position: d.position ?? d.keyPosition ?? idx,
-        codelist,
+        codelist: codelist?.entries ?? [],
+        ...(codelist?.ref ? { codelistRef: codelist.ref } : {}),
       };
     });
 
@@ -1624,9 +1740,11 @@ export class ImfSdmxService {
     startPeriod?: string,
     endPeriod?: string,
     overlay?: DimensionGroupOverlay,
+    weo = false,
+    includeMethodologyNotes = false,
   ): DataQueryResult {
     const dataset = raw.data?.dataSets?.[0];
-    const structure = raw.data?.structures?.[0];
+    const structure = raw.data?.structures?.[dataset?.structure ?? 0];
 
     // Observation dimension (TIME_PERIOD)
     const obsDims = structure?.dimensions?.observation ?? [];
@@ -1670,12 +1788,27 @@ export class ImfSdmxService {
     const groupScaleSlots = dimensionGroupSlots(groupAttrs[groupScaleIdx], groupSlotOrder);
     const groupDecimalsSlots = dimensionGroupSlots(groupAttrs[groupDecimalsIdx], groupSlotOrder);
     const groupRowFor =
-      groupUnitSlots || groupScaleSlots || groupDecimalsSlots
+      weo || groupUnitSlots || groupScaleSlots || groupDecimalsSlots
         ? buildDimensionGroupLookup(dataset?.dimensionGroupAttributes)
         : undefined;
     /** The row of the group covering this series, or an empty row when there is none. */
     const groupRowOf = (slots: number[] | undefined, keyParts: string[]) =>
       (slots && groupRowFor?.(slots, keyParts)) ?? NO_ATTRIBUTE_ROW;
+    const weoGroupPositions = new Map<WeoGroupAttribute, { index: number; slots: number[] }>();
+    if (weo) {
+      const concepts = Object.keys(WEO_GROUP_ATTRIBUTES) as WeoGroupAttribute[];
+      for (const concept of concepts) {
+        if (concept === 'methodology_notes' && !includeMethodologyNotes) continue;
+        const index = findSeriesAttrIndex(groupAttrs, WEO_GROUP_ATTRIBUTES[concept]);
+        const slots = dimensionGroupSlots(groupAttrs[index], groupSlotOrder);
+        if (slots?.every((slot) => slot >= 0 && slot < seriesDims.length)) {
+          weoGroupPositions.set(concept, { index, slots });
+        }
+      }
+    }
+    const countryUpdateIndex = weo
+      ? seriesAttrs.findIndex(({ id }) => id === 'COUNTRY_UPDATE_DATE')
+      : -1;
 
     /**
      * The same group statement, recovered from a probe response when this one
@@ -1771,6 +1904,22 @@ export class ImfSdmxService {
           ) ??
           toDecimals(overlayValueOf('decimals', seriesCodeParts)),
       };
+      if (weo) {
+        const groupText = (concept: WeoGroupAttribute) => {
+          const position = weoGroupPositions.get(concept);
+          if (!position) return null;
+          return (
+            readWeoText(groupRowOf(position.slots, seriesKeyParts)[position.index]) ??
+            overlayValueOf(concept, seriesCodeParts)
+          );
+        };
+        decodedAttributes.latest_actual_annual_data = groupText('latest_actual_annual_data');
+        decodedAttributes.base_year = groupText('base_year');
+        decodedAttributes.country_update_date = readWeoText(attrs[countryUpdateIndex]);
+        if (includeMethodologyNotes) {
+          decodedAttributes.methodology_notes = groupText('methodology_notes');
+        }
+      }
       // Series row only, and present only when the row carries one.
       const referencePeriod = codeOrLiteral(
         refPeriodIdx >= 0 ? attrs[refPeriodIdx] : undefined,
@@ -1818,9 +1967,13 @@ export class ImfSdmxService {
       }
     }
 
+    const publicationIndex = weo
+      ? (structure?.attributes?.dataSet?.findIndex(({ id }) => id === 'PUBLICATION_DATE') ?? -1)
+      : -1;
     return {
       dataflowId,
       key,
+      ...(weo ? { publicationDate: readWeoText(dataset?.attributes?.[publicationIndex]) } : {}),
       ...(startPeriod ? { startPeriod } : {}),
       ...(endPeriod ? { endPeriod } : {}),
       // Oldest period first, across frequencies — the order every consumer's prefix assumes.
@@ -1832,7 +1985,7 @@ export class ImfSdmxService {
 
   private resolveAttrValue(
     attrIdx: number,
-    attrValues: Array<string | number | null>,
+    attrValues: unknown[],
     attrDefs: Array<{ id: string; values?: Array<{ id: string; name?: string }> }>,
   ): string | null {
     if (attrIdx < 0 || attrIdx >= attrValues.length) return null;
@@ -1863,7 +2016,7 @@ export class ImfSdmxService {
    */
   private resolveDecimalsValue(
     attrIdx: number,
-    attrValues: Array<string | number | null>,
+    attrValues: unknown[],
     attrDefs: Array<{ id: string; values?: Array<{ id: string; name?: string }> }>,
   ): number | null {
     return toDecimals(this.resolveAttrValue(attrIdx, attrValues, attrDefs));

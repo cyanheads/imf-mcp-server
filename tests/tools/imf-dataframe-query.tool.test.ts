@@ -11,7 +11,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureMcpError, contractError } from '../helpers/errors.js';
-import { fencedCodeBlock, rowCells } from '../helpers/markdown-table.js';
+import { fencedCodeBlock } from '../helpers/markdown-table.js';
 
 vi.mock('@/services/canvas/canvas-accessor.js', () => ({
   getCanvas: vi.fn(),
@@ -33,96 +33,11 @@ const MOCK_ROWS = [
  */
 const EXPIRED_CANVAS_ID = 'cv0expired';
 
-const RESPONSE_ENVELOPE_CHAR_LIMIT = 100_000;
-
-function serializedSuccessEnvelopeLength(result: {
-  rows: Array<Record<string, unknown>>;
-  row_count: number;
-  truncated: boolean;
-}): number {
-  return JSON.stringify({
-    structuredContent: result,
-    content: imfDataframeQuery.format!(result),
-  }).length;
-}
-
-/** One row of `count` columns `c0`, `c1`, … each holding `value`. */
-const wideRow = (count: number, value: unknown): Record<string, unknown> =>
-  Object.fromEntries(Array.from({ length: count }, (_, i) => [`c${i}`, value]));
-
-/**
- * The success envelope 0.4.3 emitted for a one-row result: an unescaped table
- * with every name and value raw (`String(value)`, `—` for null).
- */
-function previousReleaseEnvelopeLength(row: Record<string, unknown>): number {
-  const columns = Object.keys(row);
-  const text = [
-    '**1 row**\n',
-    `| ${columns.join(' | ')} |`,
-    `| ${columns.map(() => ':---').join(' | ')} |`,
-    `| ${columns.map((col) => (row[col] == null ? '—' : String(row[col]))).join(' | ')} |`,
-  ].join('\n');
-  return JSON.stringify({
-    structuredContent: { rows: [row], row_count: 1, truncated: false },
-    content: [{ type: 'text', text }],
-  }).length;
-}
-
-/**
- * The fenced block a one-row result too wide for a table renders as, parsed by
- * the CommonMark fence rules: the fence and the `name: value` lines before the
- * first line a renderer would read as its closing fence.
- */
-function rowBlock(text: string): { fence: string; lines: string[] } {
-  const { fence, lines, closed } = fencedCodeBlock(text);
+/** Read the payload through the same fence boundaries a CommonMark renderer uses. */
+function parseFormattedResult(text: string): unknown {
+  const { lines, closed } = fencedCodeBlock(text);
   expect(closed).toBe(true);
-  return { fence, lines };
-}
-
-const ROW_BLOCK_NOTE =
-  '_This row has too many columns for a table within the response budget, so each column is listed below as one `name: value` line; structuredContent.rows carries the same row._';
-
-const FLATTENED_NOTE =
-  '_**Flattened** — nested values are shown as plain text in this list to fit the response budget; structuredContent.rows carries their structure._';
-
-/** The whole `content[]` text of a one-row result too large for any rendering of the row. */
-const POINTER_TEXT = '**1 row**\n\nToo big; see structuredContent.rows';
-
-/** A STRUCT holding one `length`-character string. */
-const bigStruct = (length: number) => ({ a: 'x'.repeat(length) });
-
-/** The longest `bigStruct` string 0.4.3 served in each of `count` columns of one row. */
-function previousReleaseStructBoundary(count: number): number {
-  let low = 0;
-  let high = RESPONSE_ENVELOPE_CHAR_LIMIT;
-  while (low < high) {
-    const midpoint = Math.ceil((low + high) / 2);
-    if (
-      previousReleaseEnvelopeLength(wideRow(count, bigStruct(midpoint))) <=
-      RESPONSE_ENVELOPE_CHAR_LIMIT
-    ) {
-      low = midpoint;
-    } else {
-      high = midpoint - 1;
-    }
-  }
-  return low;
-}
-
-/** A value as 0.4.3 rendered it in a cell: `String(value)`, `—` for null. */
-const previousReleaseText = (value: unknown) => (value == null ? '—' : String(value));
-
-/** Strip the GFM backslash escapes from one rendered cell. */
-const unescapeCell = (cell: string) => cell.replace(/\\(.)/g, '$1');
-
-/** The markdown table lines (header, separator, rows) of a formatted result. */
-function tableLines(result: {
-  rows: Array<Record<string, unknown>>;
-  row_count: number;
-  truncated: boolean;
-}): string[] {
-  const text = (imfDataframeQuery.format!(result)[0] as { text: string }).text;
-  return text.split('\n').filter((line) => line.startsWith('|'));
+  return JSON.parse(lines.join('\n'));
 }
 
 /** Wire a canvas whose `query()` resolves or rejects with the supplied outcome. */
@@ -237,762 +152,18 @@ describe('imfDataframeQuery', () => {
     await expect(imfDataframeQuery.handler(input, ctx)).resolves.toBeDefined();
   });
 
-  it('formats rows as markdown table', () => {
-    const output = {
-      rows: MOCK_ROWS as Array<Record<string, unknown>>,
-      row_count: 2,
-      truncated: false,
-    };
-    const blocks = imfDataframeQuery.format!(output);
-    const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('2020');
-    expect(text).toContain('3.5');
-    expect(text).toContain('time_period');
-    expect(text).toContain('value');
-  });
-
-  it('formats empty result set', () => {
-    const output = { rows: [], row_count: 0, truncated: false };
-    const blocks = imfDataframeQuery.format!(output);
-    const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('0');
-  });
-
-  it('renders plain strings, numbers, and null cells unchanged', () => {
-    expect(tableLines({ rows: MOCK_ROWS, row_count: 2, truncated: false })).toEqual([
+  it('formats ordinary rows as a Markdown table', () => {
+    const result = { rows: MOCK_ROWS, row_count: 2, truncated: false };
+    const [block] = imfDataframeQuery.format!(result);
+    expect(block?.type === 'text' && block.text.split('\n')).toEqual([
+      '**2 rows**',
+      '',
       '| time_period | value | status |',
       '| :--- | :--- | :--- |',
       '| 2020 | 3.5 | — |',
       '| 2021 | 5.1 | E |',
     ]);
   });
-
-  // -------------------------------------------------------------------------
-  // #59: header and cell text is escaped so every row keeps its columns
-  // -------------------------------------------------------------------------
-
-  it('#59 escapes cell text that would split, restyle, or break its row', () => {
-    const texts = ['a|b', 'a`b', 'end\\', 'p\\|q', 'x\ny', 'x\r\ny', 'x\ry'];
-    const rows = texts.map((s, i) => ({ s, n: i }));
-    const lines = tableLines({ rows, row_count: rows.length, truncated: false });
-
-    expect(lines.slice(2).map((line) => rowCells(line)[0])).toEqual([
-      'a\\|b',
-      'a\\`b',
-      'end\\\\',
-      'p\\\\\\|q',
-      'x y',
-      'x y',
-      'x y',
-    ]);
-    lines.slice(2).forEach((line, i) => {
-      const cells = rowCells(line);
-      // An unescaped | adds a cell; the row keeps exactly its two.
-      expect.soft(cells).toHaveLength(2);
-      // Unescaping gives back the text as queried, line breaks aside.
-      expect.soft(unescapeCell(cells[0]!)).toBe(texts[i]!.replace(/\r\n|\r|\n/g, ' '));
-    });
-  });
-
-  it('#59 escapes a column alias carrying | or a backtick and leaves the separator row alone', () => {
-    const rows = [{ 'c|d': 1, 'a`b': 'x', plain: 2 }];
-    const [header, separator, row] = tableLines({ rows, row_count: 1, truncated: false });
-
-    expect(header).toBe('| c\\|d | a\\`b | plain |');
-    expect(rowCells(header!).map(unescapeCell)).toEqual(['c|d', 'a`b', 'plain']);
-    expect(separator).toBe('| :--- | :--- | :--- |');
-    expect(row).toBe('| 1 | x | 2 |');
-  });
-
-  it('#59 renders STRUCT and LIST cells as their escaped compact JSON', () => {
-    // The shapes DuckDB's JSON row reader hands the tool: objects, arrays, and
-    // BIGINT as a decimal string, nested or not.
-    const rows = [
-      {
-        st: { a: 1, b: 'x|y' },
-        l: [1, 2],
-        nested: [{ k: '9223372036854775807' }],
-        big: 12n,
-      },
-    ];
-    const [header, , row] = tableLines({ rows, row_count: 1, truncated: false });
-    const cells = rowCells(row!);
-
-    expect(rowCells(header!)).toHaveLength(4);
-    expect(cells).toEqual(['{"a":1,"b":"x\\|y"}', '[1,2]', '[{"k":"9223372036854775807"}]', '12']);
-    // Unescaped, each nested cell parses back to the value structuredContent carries.
-    expect(cells.slice(0, 3).map((cell) => JSON.parse(unescapeCell(cell)))).toEqual([
-      rows[0]!.st,
-      rows[0]!.l,
-      rows[0]!.nested,
-    ]);
-  });
-
-  it('#59 fits the response budget on the escaped content, not the raw text', async () => {
-    // Each row is a 20,000-character run of |. Raw, two rows fit the budget;
-    // escaped, the content doubles and only the first row fits.
-    const rows = [
-      { payload: '|'.repeat(20_000), n: 0 },
-      { payload: '|'.repeat(20_000), n: 1 },
-    ];
-    mockCanvasQuery({ resolve: { rows, rowCount: 2, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT payload, n FROM spilled_abc123',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-    const result = imfDataframeQuery.output.parse(call.structuredContent);
-
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(result).toEqual({ rows: rows.slice(0, 1), row_count: 1, truncated: true });
-    // structuredContent keeps the raw text; only content[] carries the escapes.
-    expect(result.rows[0]?.payload).toBe('|'.repeat(20_000));
-    const [, , row] = tableLines(result);
-    expect(rowCells(row!)).toHaveLength(2);
-  });
-
-  it('#59 serves a single row that overflows only once escaped, clipping its cell in content[] alone', async () => {
-    // 0.4.3 rendered this row unescaped (~60,000 serialized characters); escaped,
-    // each | costs three, so the whole row would need ~120,000.
-    const rows = [{ payload: '|'.repeat(30_000) }];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: "SELECT repeat('|', 30000) AS payload FROM spilled_abc123 LIMIT 1",
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-
-    expect(call.isError).not.toBe(true);
-    // structuredContent is the row exactly as queried, byte for byte.
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows, row_count: 1, truncated: false }),
-    );
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows,
-      row_count: 1,
-      truncated: false,
-    });
-    // The clip spends the budget left after structuredContent: within one escaped
-    // character (three serialized) of the cap.
-    const envelope = JSON.stringify(call).length;
-    expect(envelope).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(envelope).toBeGreaterThan(RESPONSE_ENVELOPE_CHAR_LIMIT - 10);
-
-    const text = (call.content[0] as { text: string }).text;
-    const [header, separator, row, ...rest] = text
-      .split('\n')
-      .filter((line) => line.startsWith('|'));
-    expect(rest).toEqual([]);
-    expect(header).toBe('| payload |');
-    expect(separator).toBe('| :--- |');
-    const cells = rowCells(row!);
-    expect(cells).toHaveLength(1);
-    const clip = cells[0]!.match(/^(.*) … \[clipped: (\d+) of 30000 characters\]$/);
-    expect(clip).not.toBeNull();
-    const shown = Number(clip![2]);
-    expect(shown).toBeGreaterThan(10_000);
-    expect(unescapeCell(clip![1]!)).toBe('|'.repeat(shown));
-    expect(text).toContain(
-      '_**Clipped** — long values in "payload" are cut short in this table to fit the response budget; structuredContent.rows carries every value whole. Read the rest with SUBSTR(column, start, length) in a follow-up query._',
-    );
-    expect(text).not.toMatch(/truncated/i);
-  });
-
-  it('#59 shares the clip among a row’s long cells and leaves its short cells whole', async () => {
-    const rows = [
-      {
-        pipes: '|'.repeat(30_000),
-        tag: 'E',
-        ticks: '`'.repeat(30_000),
-        empty: null,
-        nested: { note: '\\|`'.repeat(10) },
-        list: Array.from({ length: 5_000 }, (_, i) => i),
-      },
-    ];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT * FROM spilled_abc123',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows, row_count: 1, truncated: false }),
-    );
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const text = (call.content[0] as { text: string }).text;
-    const [, , row] = text.split('\n').filter((line) => line.startsWith('|'));
-    const cells = rowCells(row!);
-    expect(cells).toHaveLength(6);
-    expect(cells[1]).toBe('E');
-    expect(cells[3]).toBe('—');
-    const pipes = cells[0]!.match(/^(.*) … \[clipped: (\d+) of 30000 characters\]$/);
-    const ticks = cells[2]!.match(/^(.*) … \[clipped: (\d+) of 30000 characters\]$/);
-    expect(unescapeCell(pipes![1]!)).toBe('|'.repeat(Number(pipes![2])));
-    expect(unescapeCell(ticks![1]!)).toBe('`'.repeat(Number(ticks![2])));
-    // One cap for every long cell: the two equal-width runs show the same count.
-    expect(pipes![2]).toBe(ticks![2]);
-    // The short STRUCT cell stays whole and parses back to its value.
-    expect(JSON.parse(unescapeCell(cells[4]!))).toEqual(rows[0]!.nested);
-    // The long LIST cell is clipped on its compact JSON, the text the cell shows.
-    const listJson = JSON.stringify(rows[0]!.list);
-    const list = cells[5]!.match(/^(.*) … \[clipped: (\d+) of (\d+) characters\]$/);
-    expect(Number(list![3])).toBe(listJson.length);
-    expect(list![1]).toBe(listJson.slice(0, Number(list![2])));
-    // Clipped to the same rendered length as the escaped runs, which spend two
-    // rendered characters per character shown (one more when the cap is odd).
-    expect(Number(list![2]) - 2 * Number(pipes![2])).toBeOneOf([0, 1]);
-    expect(text).toContain('long values in "pipes", "ticks", "list" are cut short');
-  });
-
-  it('#59 serves a one-row result whose column name overflows once escaped, clipping its header label', async () => {
-    // 0.4.3 rendered this alias unescaped; escaped, the header alone would need ~90,000.
-    const name = '|'.repeat(30_000);
-    const rows = [{ [name]: 1 }];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: `SELECT 1 AS "${name}" FROM spilled_abc123 LIMIT 1`,
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows, row_count: 1, truncated: false }),
-    );
-    // The label clip spends the budget left after structuredContent.
-    const envelope = JSON.stringify(call).length;
-    expect(envelope).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(envelope).toBeGreaterThan(RESPONSE_ENVELOPE_CHAR_LIMIT - 10);
-
-    const text = (call.content[0] as { text: string }).text;
-    const [header, separator, row, ...rest] = text
-      .split('\n')
-      .filter((line) => line.startsWith('|'));
-    expect(rest).toEqual([]);
-    expect(separator).toBe('| :--- |');
-    expect(rowCells(row!)).toEqual(['1']);
-    const headerCells = rowCells(header!);
-    expect(headerCells).toHaveLength(1);
-    const clip = headerCells[0]!.match(/^(.*) … \[clipped: (\d+) of 30000 characters\]$/);
-    expect(clip).not.toBeNull();
-    expect(unescapeCell(clip![1]!)).toBe('|'.repeat(Number(clip![2])));
-    expect(text).toContain(
-      "_**Clipped** — the long name of column 1 is cut short in the header row to fit the response budget; each column's full name is its key in structuredContent.rows._",
-    );
-  });
-
-  it('#59 names every clipped column name by position, leaving a short name whole', () => {
-    const rows = [{ ['|'.repeat(20_000)]: 1, tag: 'E', ['\\'.repeat(20_000)]: 3 }];
-    const result = { rows, row_count: 1, truncated: false };
-
-    const text = (imfDataframeQuery.format!(result)[0] as { text: string }).text;
-
-    expect(serializedSuccessEnvelopeLength(result)).toBeLessThanOrEqual(
-      RESPONSE_ENVELOPE_CHAR_LIMIT,
-    );
-    const [header, , row] = tableLines(result);
-    const labels = rowCells(header!);
-    expect(labels).toHaveLength(3);
-    expect(labels[0]).toMatch(/^(\\\|)+ … \[clipped: \d+ of 20000 characters\]$/);
-    expect(labels[1]).toBe('tag');
-    expect(labels[2]).toMatch(/^(\\\\)+ … \[clipped: \d+ of 20000 characters\]$/);
-    expect(rowCells(row!)).toEqual(['1', 'E', '3']);
-    expect(text).toContain(
-      "_**Clipped** — the long names of columns 1 and 3 are cut short in the header row to fit the response budget; each column's full name is its key in structuredContent.rows._",
-    );
-  });
-
-  it('#59 names a column by position when both its name and its value are clipped', async () => {
-    const name = '`'.repeat(20_000);
-    const rows = [{ [name]: '|'.repeat(20_000), tag: 'E' }];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT * FROM spilled_abc123',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows, row_count: 1, truncated: false }),
-    );
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const text = (call.content[0] as { text: string }).text;
-    const [header, , row] = text.split('\n').filter((line) => line.startsWith('|'));
-    const headerCells = rowCells(header!);
-    expect(headerCells).toHaveLength(2);
-    expect(headerCells[0]).toMatch(/^(\\`)+ … \[clipped: \d+ of 20000 characters\]$/);
-    expect(headerCells[1]).toBe('tag');
-    const cells = rowCells(row!);
-    expect(cells[0]).toMatch(/^(\\\|)+ … \[clipped: \d+ of 20000 characters\]$/);
-    expect(cells[1]).toBe('E');
-    // The note never echoes the long name: the column is named by its position.
-    expect(text).toContain(
-      "_**Clipped** — long values in column 1 are cut short in this table to fit the response budget; structuredContent.rows carries every value whole. Read the rest with SUBSTR(column, start, length) in a follow-up query. The long name of column 1 is cut short in the header row; each column's full name is its key in structuredContent.rows._",
-    );
-  });
-
-  it('#59 drops rows before it clips one, and clips the oversized row once it pages alone', async () => {
-    const small = { payload: 'x', n: 0 };
-    const big = { payload: '|'.repeat(30_000), n: 1 };
-    const call = async (rows: Array<Record<string, unknown>>) => {
-      mockCanvasQuery({ resolve: { rows, rowCount: rows.length, truncated: false, columns: [] } });
-      const input = imfDataframeQuery.input.parse({
-        canvas_id: 'canvas-abc',
-        sql: 'SELECT payload, n FROM spilled_abc123 ORDER BY n LIMIT 100 OFFSET 0',
-      });
-      return await runToolContract(imfDataframeQuery, input, { context: { tenantId: 'test' } });
-    };
-
-    // Page 1: the small row fits whole; the big one is left for the next page.
-    const first = await call([small, big]);
-    expect(first.structuredContent).toEqual({ rows: [small], row_count: 1, truncated: true });
-    const firstText = (first.content[0] as { text: string }).text;
-    expect(firstText).not.toContain('Clipped');
-    expect(firstText).toContain('| x | 0 |');
-
-    // Page 2 (OFFSET 1): the big row alone is served, clipped only in content[].
-    const second = await call([big]);
-    expect(second.isError).not.toBe(true);
-    expect(second.structuredContent).toEqual({ rows: [big], row_count: 1, truncated: false });
-    const secondText = (second.content[0] as { text: string }).text;
-    const [, , row] = secondText.split('\n').filter((line) => line.startsWith('|'));
-    expect(rowCells(row!)).toHaveLength(2);
-    expect(rowCells(row!)[1]).toBe('1');
-    expect(secondText).toContain('long values in "payload" are cut short');
-
-    // A big first row ahead of others: served alone, clipped, and marked truncated.
-    const lead = await call([big, small]);
-    expect(lead.structuredContent).toEqual({ rows: [big], row_count: 1, truncated: true });
-    const leadText = (lead.content[0] as { text: string }).text;
-    expect(leadText).toContain('long values in "payload" are cut short');
-    expect(leadText).toContain('**Truncated**');
-    expect(leadText.indexOf('**Clipped**')).toBeLessThan(leadText.indexOf('**Truncated**'));
-  });
-
-  const runQuery = async (rows: Array<Record<string, unknown>>) => {
-    mockCanvasQuery({ resolve: { rows, rowCount: rows.length, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT * FROM spilled_abc123',
-    });
-    return await runToolContract(imfDataframeQuery, input, { context: { tenantId: 'test' } });
-  };
-
-  it('#59 lists a row too wide for a table even clipped as one name: value line per column', async () => {
-    // 0.4.3 served this row (~95,000 characters); escaped, its 1,600 cells cost
-    // more than the budget even at the clip marker's length.
-    const row = wideRow(1_600, '|'.repeat(16));
-    expect(previousReleaseEnvelopeLength(row)).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const call = await runQuery([row]);
-
-    expect(call.isError).not.toBe(true);
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows: [row],
-      row_count: 1,
-      truncated: false,
-    });
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const text = (call.content[0] as { text: string }).text;
-    expect(text.startsWith(`**1 row**\n\n${ROW_BLOCK_NOTE}\n\n\`\`\`\n`)).toBe(true);
-    expect(text).not.toMatch(/^\|/m);
-    expect(text).not.toMatch(/Clipped|Truncated/);
-    const { fence, lines } = rowBlock(text);
-    expect(fence).toBe('```');
-    expect(text.endsWith(`\n${fence}`)).toBe(true);
-    // Every column name and value is recoverable, in column order, unescaped.
-    expect(lines).toEqual(Object.keys(row).map((col) => `${col}: ${'|'.repeat(16)}`));
-  });
-
-  it('#59 pages a too-wide result one row at a time, listing the row and marking the page truncated', async () => {
-    const rows = [wideRow(1_600, '|'.repeat(16)), wideRow(1_600, '`'.repeat(16))];
-
-    const call = await runQuery(rows);
-
-    expect(call.isError).not.toBe(true);
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows: rows.slice(0, 1),
-      row_count: 1,
-      truncated: true,
-    });
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    const text = (call.content[0] as { text: string }).text;
-    // The listing is the first row's, in column order.
-    expect(rowBlock(text).lines).toEqual(
-      Object.keys(rows[0]!).map((col) => `${col}: ${'|'.repeat(16)}`),
-    );
-    expect(text).toContain(ROW_BLOCK_NOTE);
-    expect(text).toMatch(/\n```\n\n_\*\*Truncated\*\* — capped by the response-size budget/);
-  });
-
-  it.each([
-    ['backslashes', '\\'.repeat(16)],
-    ['double quotes', '"'.repeat(16)],
-    ['pipes', '|'.repeat(16)],
-    ['backticks', '`'.repeat(16)],
-    ['mixed escapes', '\\|`"\\|`"\\|`"\\|`"'],
-    ['line breaks', 'a\r\nb\nc\rd\r\ne\nf'],
-    ['nulls', null],
-    ['four-string LIST', ['a', 'a', 'a', 'a']],
-    ['STRUCT', { a: 1, b: 'x|y' }],
-    ['integer LIST', [1, 2, 3]],
-    ['nested LIST', [[1, 2], [3]]],
-    ['LIST of STRUCT', [{ k: 1 }, { k: 2 }]],
-    ['empty LIST', []],
-    ['LIST holding null and a line break', [null, 'a\nb']],
-  ])(
-    '#59 serves a one-row result of short %s cells at the 0.4.3 boundary',
-    async (_name, value) => {
-      // The most columns of this cell 0.4.3 served in one row.
-      let count = 1;
-      let over = 10_000;
-      while (count + 1 < over) {
-        const midpoint = Math.floor((count + over) / 2);
-        if (
-          previousReleaseEnvelopeLength(wideRow(midpoint, value)) <= RESPONSE_ENVELOPE_CHAR_LIMIT
-        ) {
-          count = midpoint;
-        } else {
-          over = midpoint;
-        }
-      }
-      expect(previousReleaseEnvelopeLength(wideRow(count + 1, value))).toBeGreaterThan(
-        RESPONSE_ENVELOPE_CHAR_LIMIT,
-      );
-      expect(count).toBeGreaterThan(1_000);
-      const row = wideRow(count, value);
-
-      const call = await runQuery([row]);
-
-      expect(call.isError).not.toBe(true);
-      expect(imfDataframeQuery.output.parse(call.structuredContent).rows).toEqual([row]);
-      expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-      // Every value reads back from content[], as a table cell or a listed line.
-      const text = (call.content[0] as { text: string }).text;
-      const flattened = text.includes(FLATTENED_NOTE);
-      const shown = (
-        typeof value === 'object' && value !== null && !flattened
-          ? JSON.stringify(value)
-          : previousReleaseText(value)
-      ).replace(/\r\n|\r|\n/g, ' ');
-      if (/^```/m.test(text)) {
-        expect(rowBlock(text).lines).toEqual(Object.keys(row).map((col) => `${col}: ${shown}`));
-        // Listed, the row costs no more than the 0.4.3 table did.
-        expect(
-          serializedSuccessEnvelopeLength({ rows: [row], row_count: 1, truncated: false }),
-        ).toBeLessThanOrEqual(previousReleaseEnvelopeLength(row));
-      } else {
-        const [, , tableRow] = text.split('\n').filter((line) => line.startsWith('|'));
-        expect(rowCells(tableRow!).map(unescapeCell)).toEqual(Array(count).fill(shown));
-      }
-    },
-  );
-
-  it('#59 renders the listed row raw: line breaks as spaces, null as —, nested values as JSON, inside a three-backtick fence no line closes', () => {
-    const row = {
-      ...wideRow(1_600, '|'.repeat(16)),
-      ticks: 'a`````b',
-      br: 'x\r\ny\nz\rw',
-      nul: null,
-      st: { a: 1, b: 'x|y' },
-      l: [1, 2],
-      'multi\nline': 'v',
-      quoted: 'say "\\hi\\"',
-    };
-
-    const text = (
-      imfDataframeQuery.format!({ rows: [row], row_count: 1, truncated: false })[0] as {
-        text: string;
-      }
-    ).text;
-    const { fence, lines } = rowBlock(text);
-
-    expect(fence).toBe('```');
-    expect(lines.slice(1_600)).toEqual([
-      'ticks: a`````b',
-      'br: x y z w',
-      'nul: —',
-      'st: {"a":1,"b":"x|y"}',
-      'l: [1,2]',
-      'multi line: v',
-      'quoted: say "\\hi\\"',
-    ]);
-    // The nested values fit as JSON, so nothing is flattened.
-    expect(text).not.toContain('Flattened');
-    expect(text.endsWith('\n```')).toBe(true);
-  });
-
-  it('#59 serves a one-row result holding a long backtick run inside a fixed three-backtick fence', async () => {
-    // 0.4.3 served this row in 84,001 characters (83,925 without the last two
-    // columns); a fence sized past the run costs its length twice more.
-    const run = '`'.repeat(12_500);
-    const row = {
-      ...wideRow(1_000, '|'.repeat(16)),
-      ticks: run,
-      '```': 'v',
-      '````name': '```',
-    };
-    expect(previousReleaseEnvelopeLength(row)).toBe(84_001);
-
-    const call = await runQuery([row]);
-
-    expect(call.isError).not.toBe(true);
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows: [row],
-      row_count: 1,
-      truncated: false,
-    });
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    const text = (call.content[0] as { text: string }).text;
-    expect(text).toContain(ROW_BLOCK_NOTE);
-    // Read by the CommonMark fence rules, no line closes the block early: a value
-    // that is a backtick run and names that open with backticks all stay inside.
-    const { fence, lines } = rowBlock(text);
-    expect(fence).toBe('```');
-    expect(lines).toEqual([
-      ...Object.keys(wideRow(1_000, '')).map((col) => `${col}: ${'|'.repeat(16)}`),
-      `ticks: ${run}`,
-      '```: v',
-      '````name: ```',
-    ]);
-    expect(text.endsWith('\n```')).toBe(true);
-  });
-
-  it('#59 flattens nested values in the listed row as 0.4.3 rendered them when their JSON would not fit', async () => {
-    // 2,000 four-string LIST columns: 0.4.3 served the row in 99,904 characters,
-    // and as JSON the listed row would cost 118,083.
-    const row = wideRow(2_000, ['a', 'a', 'a', 'a']);
-    expect(previousReleaseEnvelopeLength(row)).toBe(99_904);
-
-    const call = await runQuery([row]);
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows: [row], row_count: 1, truncated: false }),
-    );
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    const text = (call.content[0] as { text: string }).text;
-    expect(rowBlock(text).lines).toEqual(Object.keys(row).map((col) => `${col}: a,a,a,a`));
-    expect(text.endsWith(`\n\`\`\`\n\n${FLATTENED_NOTE}`)).toBe(true);
-    expect(text).not.toContain('"a"');
-  });
-
-  it('#59 flattens a STRUCT as 0.4.3 did and keeps the disclosure above the truncation note', () => {
-    const row = wideRow(1_800, { k: 'v', n: [1, 2] });
-
-    const text = (
-      imfDataframeQuery.format!({ rows: [row], row_count: 1, truncated: true })[0] as {
-        text: string;
-      }
-    ).text;
-
-    expect(rowBlock(text).lines.slice(0, 2)).toEqual([
-      'c0: [object Object]',
-      'c1: [object Object]',
-    ]);
-    expect(text).toContain(
-      `\n\`\`\`\n\n${FLATTENED_NOTE}\n\n_**Truncated** — capped by the response-size budget`,
-    );
-  });
-
-  it('#59 serves the one-column STRUCT row 0.4.3 served at its boundary, pointing content[] at structuredContent', async () => {
-    // 0.4.3 rendered the STRUCT as `[object Object]`; its JSON fills the budget.
-    expect(previousReleaseStructBoundary(1)).toBe(99_832);
-    const row = wideRow(1, bigStruct(99_832));
-    expect(previousReleaseEnvelopeLength(row)).toBe(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const call = await runQuery([row]);
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call.structuredContent)).toBe(
-      JSON.stringify({ rows: [row], row_count: 1, truncated: false }),
-    );
-    expect(call.content).toEqual([{ type: 'text', text: POINTER_TEXT }]);
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-  });
-
-  it.each(Array.from({ length: 40 }, (_, index) => index + 1))(
-    '#59 serves %i STRUCT columns at their 0.4.3 boundary',
-    async (count) => {
-      const row = wideRow(count, bigStruct(previousReleaseStructBoundary(count)));
-      expect(previousReleaseEnvelopeLength(row)).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-      const call = await runQuery([row]);
-
-      expect(call.isError).not.toBe(true);
-      expect(JSON.stringify(call.structuredContent)).toBe(
-        JSON.stringify({ rows: [row], row_count: 1, truncated: false }),
-      );
-      expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-      // Listed flattened wherever that listing fits the budget; pointed at only where it does not.
-      const listed = [
-        `**1 row**\n\n${ROW_BLOCK_NOTE}\n\n\`\`\``,
-        ...Object.keys(row).map((col) => `${col}: [object Object]`),
-        `\`\`\`\n\n${FLATTENED_NOTE}`,
-      ].join('\n');
-      const listedFits =
-        JSON.stringify({
-          structuredContent: { rows: [row], row_count: 1, truncated: false },
-          content: [{ type: 'text', text: listed }],
-        }).length <= RESPONSE_ENVELOPE_CHAR_LIMIT;
-      expect(call.content).toEqual([{ type: 'text', text: listedFits ? listed : POINTER_TEXT }]);
-    },
-  );
-
-  it('#59 keeps the truncation note under the pointer when rows were dropped', async () => {
-    const row = wideRow(1, bigStruct(99_600));
-    const pointed = `${POINTER_TEXT}\n\n_**Truncated** — capped by the response-size budget or canvas row limit, and more rows may match. Page the remainder with a stable ORDER BY plus LIMIT/OFFSET, or narrow the query._`;
-
-    expect(imfDataframeQuery.format!({ rows: [row], row_count: 1, truncated: true })).toEqual([
-      { type: 'text', text: pointed },
-    ]);
-
-    const call = await runQuery([row, row]);
-
-    expect(call.isError).not.toBe(true);
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows: [row],
-      row_count: 1,
-      truncated: true,
-    });
-    expect(call.content).toEqual([{ type: 'text', text: pointed }]);
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-  });
-
-  it('#59 points no longer than the cheapest 0.4.3 table of a row that can reach the pointer', () => {
-    // A cell under 15 characters carries too little JSON to reach the pointer, so the
-    // cheapest such table is one `[object Object]` column; an empty name undercuts
-    // DuckDB, which rejects zero-length identifiers.
-    const pointerLength = JSON.stringify(
-      imfDataframeQuery.format!({
-        rows: [{ payload: 'x'.repeat(RESPONSE_ENVELOPE_CHAR_LIMIT) }],
-        row_count: 1,
-        truncated: false,
-      }),
-    ).length;
-    const cheapestPrevious =
-      previousReleaseEnvelopeLength({ '': {} }) -
-      JSON.stringify({ structuredContent: { rows: [{ '': {} }], row_count: 1, truncated: false } })
-        .length -
-      ',"content":'.length;
-
-    expect(cheapestPrevious).toBe(pointerLength);
-    expect(pointerLength).toBe(75);
-  });
-
-  it('#59 serves a row whose structuredContent with the pointer is exactly the budget, and refuses one character more', async () => {
-    const served = await runQuery([{ payload: 'x'.repeat(99_835) }]);
-
-    expect(served.isError).not.toBe(true);
-    expect(served.content).toEqual([{ type: 'text', text: POINTER_TEXT }]);
-    expect(JSON.stringify(served).length).toBe(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const refused = contractError(await runQuery([{ payload: 'x'.repeat(99_836) }]));
-    expect(refused.data?.reason).toBe('response_too_large');
-    expect(refused.message).toContain('as structured content alone');
-  });
-
-  it.each([
-    ['plain text', 'abcdefgh'],
-    ['backslashes', '\\'.repeat(8)],
-    ['double quotes', '"'.repeat(8)],
-    ['pipes', '|'.repeat(8)],
-    ['backticks', '`'.repeat(8)],
-    ['line breaks', 'a\r\nb\nc'],
-    ['nulls', null],
-    ['numbers', 3.25],
-    ['booleans', true],
-    ['BIGINT text', '9223372036854775807'],
-    ['four-string LIST', ['a', 'a', 'a', 'a']],
-    ['STRUCT', { a: 1, b: 'x|y' }],
-    ['LIST of STRUCT', [{ k: 1 }, { k: 2 }]],
-    [
-      'MAP',
-      [
-        { key: 'k', value: 'v' },
-        { key: 'j', value: 'w' },
-      ],
-    ],
-    ['nested LIST', [[1, 2], [3]]],
-    ['empty LIST', []],
-  ])(
-    '#59 a listed %s column costs at least nine serialized characters less than its 0.4.3 table column',
-    (_name, value) => {
-      // Every column name has five characters, so each added column costs the same.
-      const row = (count: number) =>
-        Object.fromEntries(
-          Array.from({ length: count }, (_, i) => [`k${String(i).padStart(4, '0')}`, value]),
-        );
-      const format = (count: number) =>
-        imfDataframeQuery.format!({ rows: [row(count)], row_count: 1, truncated: false });
-      const previousContentLength = (count: number) =>
-        previousReleaseEnvelopeLength(row(count)) -
-        JSON.stringify({ rows: [row(count)], row_count: 1, truncated: false }).length;
-
-      // The listing is served only between the counts a table fits at and the counts
-      // only the pointer fits at; measure across 100 columns inside that window, in
-      // the flattened form wherever a nested value is ever flattened.
-      const forms = new Map<number, string | undefined>();
-      const listedForm = (count: number) => {
-        if (!forms.has(count)) {
-          const text = (format(count)[0] as { text: string }).text;
-          forms.set(
-            count,
-            /^```$/m.test(text)
-              ? text.includes(FLATTENED_NOTE)
-                ? 'flattened'
-                : 'json'
-              : undefined,
-          );
-        }
-        return forms.get(count);
-      };
-      const windowStart = (form: string) =>
-        Array.from({ length: 98 }, (_, i) => 100 * (i + 1)).find(
-          (count) => listedForm(count) === form && listedForm(count + 100) === form,
-        );
-      const nested = typeof value === 'object' && value !== null;
-      const start = (nested ? windowStart('flattened') : undefined) ?? windowStart('json');
-      expect(start).toBeDefined();
-      const end = start! + 100;
-      const flattened = listedForm(end) === 'flattened';
-
-      const { lines } = rowBlock((format(end)[0] as { text: string }).text);
-      const shown = nested && !flattened ? JSON.stringify(value) : previousReleaseText(value);
-      expect(lines.at(-1)).toBe(
-        `k${String(end - 1).padStart(4, '0')}: ${shown.replace(/\r\n|\r|\n/g, ' ')}`,
-      );
-
-      const listed = JSON.stringify(format(end)).length - JSON.stringify(format(start!)).length;
-      const previous = previousContentLength(end) - previousContentLength(start!);
-      expect(listed).toBeLessThanOrEqual(previous - 9 * 100);
-    },
-  );
-
-  // -------------------------------------------------------------------------
-  // #9: canvas_not_found recovery text
-  // -------------------------------------------------------------------------
 
   it('canvas_not_found recovery tells caller to re-run imf_query_dataset', () => {
     // Verify the error contract recovery no longer includes the provider hint
@@ -1061,7 +232,7 @@ describe('imfDataframeQuery', () => {
     ).text;
 
     // A complete result says nothing about truncation — the common case stays quiet.
-    expect(text).not.toMatch(/truncated/i);
+    expect(text).not.toContain('**Truncated**');
     expect(text).not.toContain('capped');
     expect(text).not.toContain('OFFSET');
   });
@@ -1071,128 +242,6 @@ describe('imfDataframeQuery', () => {
     expect(description).not.toMatch(/before the cap|may exceed/i);
     expect(description).toMatch(/materialized/i);
   });
-
-  // -------------------------------------------------------------------------
-  // #38: the complete two-channel response stays within its character budget
-  // -------------------------------------------------------------------------
-
-  it('#38 caps a 10,000-row dual-channel success envelope at 100,000 characters', async () => {
-    const rows = Array.from({ length: 10_000 }, (_, index) => ({
-      series_key: `USA.NGDP_RPCH.A.${index}`,
-      time_period: String(2000 + (index % 100)),
-      value: index / 10,
-      status: index % 2 === 0 ? null : 'E',
-    }));
-    mockCanvasQuery({ resolve: { rows, rowCount: rows.length, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT * FROM spilled_abc123 ORDER BY series_key',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-    const result = imfDataframeQuery.output.parse(call.structuredContent);
-
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(result.row_count).toBe(result.rows.length);
-    expect(result.truncated).toBe(true);
-    expect(result.rows).toEqual(rows.slice(0, result.row_count));
-    expect(
-      serializedSuccessEnvelopeLength({
-        rows: rows.slice(0, result.row_count + 1),
-        row_count: result.row_count + 1,
-        truncated: true,
-      }),
-    ).toBeGreaterThan(RESPONSE_ENVELOPE_CHAR_LIMIT);
-
-    const content = JSON.stringify(imfDataframeQuery.format!(result));
-    expect(content).toContain(String(result.rows.at(-1)?.series_key));
-    expect(content).not.toContain(String(rows[result.row_count]?.series_key));
-  });
-
-  it('#38 keeps a complete result whose emitted envelope is exactly 100,000 characters', async () => {
-    const rows = [{ payload: 'x'.repeat(49_911), n: 0 }];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT payload, n FROM spilled_abc123',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-    const result = imfDataframeQuery.output.parse(call.structuredContent);
-
-    expect(JSON.stringify(call).length).toBe(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(result).toEqual({ rows, row_count: 1, truncated: false });
-  });
-
-  it('#38 #59 serves a single row one character past the boundary, clipping its long cell', async () => {
-    const rows = [{ payload: 'x'.repeat(49_912), n: 0 }];
-    mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-    const input = imfDataframeQuery.input.parse({
-      canvas_id: 'canvas-abc',
-      sql: 'SELECT payload, n FROM spilled_abc123',
-    });
-
-    const call = await runToolContract(imfDataframeQuery, input, {
-      context: { tenantId: 'test' },
-    });
-
-    expect(call.isError).not.toBe(true);
-    expect(imfDataframeQuery.output.parse(call.structuredContent)).toEqual({
-      rows,
-      row_count: 1,
-      truncated: false,
-    });
-    const envelope = JSON.stringify(call).length;
-    expect(envelope).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    expect(envelope).toBeGreaterThan(RESPONSE_ENVELOPE_CHAR_LIMIT - 10);
-    // Read from the content[] the caller receives: the clip shows exactly the count it names.
-    const text = (call.content[0] as { text: string }).text;
-    const [header, separator, row, ...rest] = text
-      .split('\n')
-      .filter((line) => line.startsWith('|'));
-    expect([header, separator, rest]).toEqual(['| payload | n |', '| :--- | :--- |', []]);
-    const cells = rowCells(row!);
-    expect(cells).toHaveLength(2);
-    const clip = cells[0]!.match(/^(x*) … \[clipped: (\d+) of 49912 characters\]$/);
-    expect(clip).not.toBeNull();
-    expect(clip![1]).toBe('x'.repeat(Number(clip![2])));
-    expect(cells[1]).toBe('0');
-  });
-
-  it.each([
-    ['its structuredContent alone exceeds the budget', [{ payload: 'x'.repeat(100_000), n: 0 }]],
-    [
-      'the structuredContent of its 6,000 short cells alone exceeds the budget',
-      [
-        Object.fromEntries(
-          Array.from({ length: 6_000 }, (_, i) => [`c${String(i).padStart(4, '0')}`, 'abcdefgh']),
-        ),
-      ],
-    ],
-  ])(
-    '#38 rejects a single row that cannot fit even with content[] reduced to a pointer, with actionable recovery: %s',
-    async (_name, rows) => {
-      mockCanvasQuery({ resolve: { rows, rowCount: 1, truncated: false, columns: [] } });
-      const input = imfDataframeQuery.input.parse({
-        canvas_id: 'canvas-abc',
-        sql: 'SELECT * FROM spilled_abc123',
-      });
-
-      const error = contractError(
-        await runToolContract(imfDataframeQuery, input, { context: { tenantId: 'test' } }),
-      );
-
-      expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
-      expect(error.data?.reason).toBe('response_too_large');
-      expect(error.data?.recovery).toMatchObject({
-        hint: expect.stringMatching(/fewer columns|aggregate|shorter values/i),
-      });
-    },
-  );
 
   it('#38 reports an exhausted empty page as complete', async () => {
     mockCanvasQuery({ resolve: { rows: [], rowCount: 0, truncated: false, columns: [] } });
@@ -1207,7 +256,7 @@ describe('imfDataframeQuery', () => {
 
     expect(result).toEqual({ rows: [], row_count: 0, truncated: false });
     expect(text).not.toContain('OFFSET');
-    expect(text).not.toMatch(/truncated/i);
+    expect(text).not.toContain('**Truncated**');
   });
 
   // -------------------------------------------------------------------------
@@ -1490,7 +539,7 @@ describe('imfDataframeQuery over a DuckDB canvas', () => {
   beforeAll(async () => {
     exportRoot = await mkdtemp(join(tmpdir(), 'imf-dataframe-query-test-'));
     const provider = new DuckdbProvider({
-      defaultRowLimit: 10_000,
+      defaultRowLimit: 2,
       exportRootPath: exportRoot,
       memoryLimitMb: 256,
       schemaSniffRows: 100,
@@ -1525,90 +574,82 @@ describe('imfDataframeQuery over a DuckDB canvas', () => {
   const textOf = (call: Awaited<ReturnType<typeof run>>) =>
     (call.content as Array<{ type: string; text: string }>)[0]!.text;
 
-  it('#59 keeps one cell per column for a | in a cell or alias and a line break in a cell', async () => {
+  it('#77 returns a wide SQL row whole and preserves nested values and newlines', async () => {
     const call = await run(
-      `SELECT 'a|b' AS s, 'x' || chr(10) || 'y' AS t, 1 AS "c|d" FROM ${table} LIMIT 1`,
+      `SELECT repeat('x', 120000) AS payload, {'levels': [[1, 2], [3]], 'label': 'a' || chr(10) || 'b'} AS nested FROM ${table} LIMIT 1`,
     );
-
-    expect(textOf(call).split('\n').slice(2)).toEqual([
-      '| s | t | c\\|d |',
-      '| :--- | :--- | :--- |',
-      '| a\\|b | x y | 1 |',
-    ]);
-    expect(imfDataframeQuery.output.parse(call.structuredContent).rows).toEqual([
-      { s: 'a|b', t: 'x\ny', 'c|d': 1 },
-    ]);
+    const result = {
+      rows: [{ payload: 'x'.repeat(120_000), nested: { levels: [[1, 2], [3]], label: 'a\nb' } }],
+      row_count: 1,
+      truncated: false,
+    };
+    expect(call.structuredContent).toEqual(result);
+    expect(parseFormattedResult(textOf(call))).toEqual(result);
   });
 
-  it('#59 renders DuckDB STRUCT, LIST, and nested BIGINT values as the JSON rows carry them', async () => {
+  it('#77 preserves the SQL page even when the selected rows exceed the old response budget', async () => {
     const call = await run(
-      `SELECT {'a': 1, 'b': 'x|y'} AS st, [1, 2] AS l, [{'k': 9223372036854775807::BIGINT}] AS nb FROM ${table} LIMIT 1`,
+      `SELECT repeat('x', 40000) AS payload, time_period FROM ${table} ORDER BY time_period LIMIT 2`,
     );
-    const { rows } = imfDataframeQuery.output.parse(call.structuredContent);
-    const row = textOf(call).split('\n').at(-1)!;
-
-    expect(rows).toEqual([
-      { st: { a: 1, b: 'x|y' }, l: [1, 2], nb: [{ k: '9223372036854775807' }] },
-    ]);
-    expect(row).toBe('| {"a":1,"b":"x\\|y"} | [1,2] | [{"k":"9223372036854775807"}] |');
+    expect(call.structuredContent).toMatchObject({ row_count: 2, truncated: false });
+    expect(textOf(call)).toContain(`| ${'x'.repeat(40_000)} | 2024-01 |`);
+    expect(textOf(call)).toContain(`| ${'x'.repeat(40_000)} | 2024-02 |`);
   });
 
-  it('#59 lists a 1,600-column row of short | cells one name: value line per column', async () => {
-    const columns = Array.from({ length: 1_600 }, (_, i) => `repeat('|', 16) AS c${i}`);
-    const call = await run(`SELECT ${columns.join(', ')} FROM ${table} LIMIT 2`);
+  it('preserves column names, strings, STRUCT, LIST, MAP, and nested BIGINT values', async () => {
+    const call = await run(
+      `SELECT 'a|b' AS "c|d", 'x' || chr(10) || 'y' AS newline, {'items': [9223372036854775807::BIGINT]} AS nested, MAP {'k': 1} AS mapping FROM ${table} LIMIT 1`,
+    );
+    expect(call.structuredContent).toEqual({
+      rows: [
+        {
+          'c|d': 'a|b',
+          newline: 'x\ny',
+          nested: { items: ['9223372036854775807'] },
+          mapping: [{ key: 'k', value: 1 }],
+        },
+      ],
+      row_count: 1,
+      truncated: false,
+    });
+    expect(parseFormattedResult(textOf(call))).toEqual(call.structuredContent);
+  });
 
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
+  it('preserves backtick runs and a wide projection', async () => {
+    const columns = Array.from({ length: 1_600 }, (_, index) => `'|' AS c${index}`);
+    const call = await run(
+      `SELECT ${columns.join(', ')}, repeat(chr(96), 12500) AS ticks FROM ${table} LIMIT 1`,
+    );
     const result = imfDataframeQuery.output.parse(call.structuredContent);
-    expect(result).toMatchObject({ row_count: 1, truncated: true });
-    expect(rowBlock(textOf(call)).lines).toEqual(
-      Array.from({ length: 1_600 }, (_, i) => `c${i}: ${'|'.repeat(16)}`),
-    );
+    expect(Object.keys(result.rows[0]!).length).toBe(1_601);
+    expect(result.rows[0]?.c1599).toBe('|');
+    expect(result.rows[0]?.ticks).toBe(String.fromCharCode(96).repeat(12_500));
+    expect(parseFormattedResult(textOf(call))).toEqual(result);
   });
 
-  it('#59 lists a row holding a 12,500-backtick value inside a three-backtick fence', async () => {
-    const columns = Array.from({ length: 1_000 }, (_, i) => `repeat('|', 16) AS c${i}`);
-    const call = await run(
-      `SELECT ${columns.join(', ')}, repeat('\`', 12500) AS ticks, 'v' AS "\`\`\`x" FROM ${table} LIMIT 1`,
-    );
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    const { fence, lines } = rowBlock(textOf(call));
-    expect(fence).toBe('```');
-    expect(lines.slice(-2)).toEqual([`ticks: ${'`'.repeat(12_500)}`, '```x: v']);
-    expect(lines).toHaveLength(1_002);
-  });
-
-  it('#59 flattens 2,000 DuckDB LIST columns in the listed row, keeping their structure in rows', async () => {
-    const columns = Array.from({ length: 2_000 }, (_, i) => `['a', 'a', 'a', 'a'] AS c${i}`);
-    const call = await run(`SELECT ${columns.join(', ')} FROM ${table} LIMIT 1`);
-
-    expect(call.isError).not.toBe(true);
-    expect(JSON.stringify(call).length).toBeLessThanOrEqual(RESPONSE_ENVELOPE_CHAR_LIMIT);
-    const result = imfDataframeQuery.output.parse(call.structuredContent);
-    expect(result).toMatchObject({ row_count: 1, truncated: false });
-    expect(result.rows[0]?.c1999).toEqual(['a', 'a', 'a', 'a']);
-    const text = textOf(call);
-    expect(rowBlock(text).lines).toEqual(Array.from({ length: 2_000 }, (_, i) => `c${i}: a,a,a,a`));
-    expect(text.endsWith(FLATTENED_NOTE)).toBe(true);
-  });
-
-  it('#59 renders a DuckDB MAP in the listed row as the JSON rows carry, or flattened as 0.4.3 did', async () => {
-    const columns = Array.from({ length: 1_600 }, (_, i) => `repeat('|', 16) AS c${i}`);
-    const call = await run(`SELECT ${columns.join(', ')}, MAP {'k': 1} AS m FROM ${table} LIMIT 1`);
-
-    const { rows } = imfDataframeQuery.output.parse(call.structuredContent);
-    // DuckDB hands a MAP over as a list of key/value entries.
-    expect(rows[0]?.m).toEqual([{ key: 'k', value: 1 }]);
-    expect(rowBlock(textOf(call)).lines.at(-1)).toBe('m: [{"key":"k","value":1}]');
-    expect(
-      imfDataframeQuery.format!({
-        rows: [wideRow(1_700, rows[0]?.m)],
-        row_count: 1,
-        truncated: false,
-      })[0],
-    ).toMatchObject({ text: expect.stringContaining('\nc1699: [object Object]\n```') });
+  it('flags only an actual provider cut, and deterministic paging reaches the remainder', async () => {
+    const source = `SELECT a.time_period AS a, b.time_period AS b FROM ${table} a CROSS JOIN ${table} b ORDER BY a, b`;
+    const [capped, exact, next, exhausted] = await Promise.all([
+      run(source),
+      run(`${source} LIMIT 2`),
+      run(`${source} LIMIT 2 OFFSET 2`),
+      run(`${source} LIMIT 2 OFFSET 4`),
+    ]);
+    expect(capped.structuredContent).toMatchObject({ row_count: 2, truncated: true });
+    expect(exact.structuredContent).toMatchObject({ row_count: 2, truncated: false });
+    expect(next.structuredContent).toEqual({
+      rows: [
+        { a: '2024-02', b: '2024-01' },
+        { a: '2024-02', b: '2024-02' },
+      ],
+      row_count: 2,
+      truncated: false,
+    });
+    expect(exhausted.structuredContent).toEqual({ rows: [], row_count: 0, truncated: false });
+    expect(textOf(capped)).toContain('**Truncated**');
+    expect(textOf(exact)).not.toContain('**Truncated**');
+    expect(textOf(next)).toContain('| 2024-02 | 2024-02 |');
+    expect(textOf(exhausted)).toBe('**0 rows**');
   });
 
   it.each([

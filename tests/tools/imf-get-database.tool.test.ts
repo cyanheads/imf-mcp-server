@@ -171,6 +171,7 @@ describe('imfGetDatabase', () => {
       version: '9.0.0',
       name: 'World Economic Outlook',
       dimension_id: 'COUNTRY',
+      hierarchies: null,
       key_format: 'COUNTRY.INDICATOR.FREQUENCY',
       truncated: true,
       dimensions: [

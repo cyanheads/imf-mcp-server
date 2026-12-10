@@ -1,6 +1,6 @@
 # imf-mcp-server - Directory Structure
 
-Generated on: 2026-11-12 12:09:44
+Generated on: 2026-12-10 14:10:09
 
 ```text
 imf-mcp-server/
@@ -167,15 +167,21 @@ imf-mcp-server/
 │   │   │       ├── imf-query-dataset.tool.ts
 │   │   │       └── index.ts
 │   │   ├── codelist-page.ts
+│   │   ├── dataset-key.ts
+│   │   ├── hierarchy-page.ts
 │   │   ├── markdown-table.ts
-│   │   └── optional-input.ts
+│   │   ├── optional-input.ts
+│   │   └── series-code-labels.ts
 │   ├── services/
 │   │   ├── canvas/
 │   │   │   └── canvas-accessor.ts
 │   │   └── imf-sdmx/
+│   │       ├── country-codes.ts
+│   │       ├── imf-hierarchy.ts
 │   │       ├── imf-sdmx-service.ts
 │   │       ├── time-period.ts
-│   │       └── types.ts
+│   │       ├── types.ts
+│   │       └── weo-attributes.ts
 │   └── index.ts
 ├── tests/
 │   ├── helpers/
@@ -191,15 +197,18 @@ imf-mcp-server/
 │   ├── services/
 │   │   └── imf-sdmx/
 │   │       ├── imf-sdmx-service.test.ts
-│   │       └── time-period.test.ts
+│   │       ├── time-period.test.ts
+│   │       └── weo-attributes.test.ts
 │   ├── tools/
 │   │   ├── imf-dataframe-describe.tool.test.ts
 │   │   ├── imf-dataframe-drop.registry.test.ts
 │   │   ├── imf-dataframe-drop.tool.test.ts
 │   │   ├── imf-dataframe-query.tool.test.ts
 │   │   ├── imf-get-database.tool.test.ts
+│   │   ├── imf-hierarchy.test.ts
 │   │   ├── imf-list-databases.tool.test.ts
-│   │   └── imf-query-dataset.tool.test.ts
+│   │   ├── imf-query-dataset.tool.test.ts
+│   │   └── imf-weo-metadata.test.ts
 │   ├── cache-hints.test.ts
 │   ├── markdown-table.test.ts
 │   └── startup.test.ts

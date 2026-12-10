@@ -13,16 +13,20 @@ import {
   CODELIST_PREVIEW_LIMIT,
   MAX_CODELIST_PAGE_LIMIT,
   projectCodelist,
+  projectCodeRows,
 } from '@/mcp-server/codelist-page.js';
+import { formatHierarchy, hierarchyPage, hierarchyReference } from '@/mcp-server/hierarchy-page.js';
 import {
   blankAsUnset,
   blankAsUnsetBoolean,
   blankAsUnsetNumber,
 } from '@/mcp-server/optional-input.js';
+import { hierarchySelector } from '@/services/imf-sdmx/imf-hierarchy.js';
 import { getImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
 
 /** IMF SDMX 3.0 data portal base URL — used to construct per-dataflow attribution links. */
 const IMF_DATA_PORTAL = 'https://data.imf.org/';
+const HIERARCHY_ENRICHMENT_BUDGET_MS = 5_000;
 
 export const imfGetDatabase = tool('imf_get_database', {
   description:
@@ -32,6 +36,7 @@ export const imfGetDatabase = tool('imf_get_database', {
     'Required before imf_query_dataset — SDMX keys are opaque without codelist lookups. ' +
     `Each codelist is capped at the first ${CODELIST_PREVIEW_LIMIT} entries by default, including previews filtered by codelist_filter. ` +
     'Set dimension_id to retrieve one codelist with bounded limit/offset paging after the optional codelist_filter, which keeps codes whose ID or name contains every word given. ' +
+    'A selected dimension advertises any IMF hierarchies that reference its codelist. Pass hierarchy_id to page a tree by node occurrence, including links to its parents. ' +
     'Set available_only=true to page codes the dataflow actually publishes, with series and time coverage metadata; availability filtering happens before codelist_filter and paging. ' +
     'The imf://database/{dataflow_id} resource provides the same bounded discovery summary. ' +
     'Country codes are ISO 3-letter (USA, GBR, DEU), not ISO 2-letter (US, GB, DE). ' +
@@ -67,6 +72,9 @@ export const imfGetDatabase = tool('imf_get_database', {
       dimension_id: blankAsUnset(z.string().trim().min(1).optional()).describe(
         'Exact dimension ID from this tool, e.g. INDICATOR. Select one dimension to page beyond its preview.',
       ),
+      hierarchy_id: blankAsUnset(z.string().trim().min(1).optional()).describe(
+        'Hierarchy ID from the selected dimension, or agency:id(version) to select an exact version, e.g. IMF.RES:H_WEO_COUNTRIES(1.0.1). Requires dimension_id and cannot be combined with available_only.',
+      ),
       limit: blankAsUnsetNumber(
         z.number().int().min(1).max(CODELIST_PAGE_LIMIT_CEILING).optional(),
       ).describe(
@@ -87,6 +95,16 @@ export const imfGetDatabase = tool('imf_get_database', {
           code: 'custom',
           path: ['dimension_id'],
           message: 'dimension_id is required when limit or offset is provided.',
+        });
+      }
+      if (
+        input.hierarchy_id !== undefined &&
+        (input.dimension_id === undefined || input.available_only)
+      ) {
+        refinement.addIssue({
+          code: 'custom',
+          path: ['hierarchy_id'],
+          message: 'hierarchy_id requires dimension_id and cannot be combined with available_only.',
         });
       }
     }),
@@ -151,13 +169,25 @@ export const imfGetDatabase = tool('imf_get_database', {
       .string()
       .optional()
       .describe('Selected dimension ID. Absent when previews for every dimension were returned.'),
+    hierarchies: z
+      .array(hierarchyReference)
+      .nullable()
+      .optional()
+      .describe(
+        'Hierarchy references for the selected codelist. Null when unavailable, empty when none reference the codelist, and omitted without dimension_id.',
+      ),
+    hierarchy: hierarchyPage
+      .optional()
+      .describe('Selected hierarchy page. Present when hierarchy_id is supplied.'),
     key_format: z
       .string()
       .describe(
         'Dimension names in dot-separated keyPosition order, e.g. COUNTRY.INDICATOR.FREQUENCY. ' +
           'Use this exact format when constructing the key for imf_query_dataset.',
       ),
-    truncated: z.boolean().describe('True when any returned dimension page omits matching codes.'),
+    truncated: z
+      .boolean()
+      .describe('True when the returned codelist or hierarchy page omits matching rows.'),
     dimensions: z
       .array(
         z
@@ -214,7 +244,9 @@ export const imfGetDatabase = tool('imf_get_database', {
           })
           .describe('A single dimension with its codelist or published availability coverage.'),
       )
-      .describe('All dimension previews, or the one selected dimension page.'),
+      .describe(
+        'All dimension previews, or the one selected dimension page. Empty when a hierarchy page is selected.',
+      ),
     source: z
       .string()
       .describe(
@@ -262,6 +294,27 @@ export const imfGetDatabase = tool('imf_get_database', {
       retryable: true,
       recovery:
         'Retry in a few moments; the IMF availability endpoint did not return usable coverage.',
+    },
+    {
+      reason: 'hierarchy_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The selected hierarchy or its codelist references could not be resolved',
+      retryable: true,
+      recovery:
+        'Retry the selected dimension lookup, or omit hierarchy_id for ordinary codelist paging.',
+    },
+    {
+      reason: 'hierarchy_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No advertised hierarchy for the selected dimension matches hierarchy_id',
+      recovery:
+        'Call imf_get_database for the selected dimension and use an advertised hierarchy reference.',
+    },
+    {
+      reason: 'hierarchy_ambiguous',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The hierarchy ID matches multiple advertised hierarchy references',
+      recovery: 'Use the exact hierarchy reference in agency:id(version) form.',
     },
   ],
 
@@ -344,12 +397,16 @@ export const imfGetDatabase = tool('imf_get_database', {
       );
     }
 
-    const dimensionsToProject = selectedDimension ? [selectedDimension] : structure.dimensions;
     const limit =
       input.limit === undefined ? undefined : Math.min(input.limit, MAX_CODELIST_PAGE_LIMIT);
     if (input.limit !== undefined && input.limit > MAX_CODELIST_PAGE_LIMIT) {
       ctx.enrich({ requested_limit: input.limit, applied_limit: MAX_CODELIST_PAGE_LIMIT });
     }
+    const pageOptions = {
+      ...(input.codelist_filter ? { filter: input.codelist_filter } : {}),
+      ...(selectedDimension && limit !== undefined ? { limit } : {}),
+      ...(selectedDimension && input.offset !== undefined ? { offset: input.offset } : {}),
+    };
     let availability: Awaited<ReturnType<typeof svc.fetchDataflowAvailability>> | undefined;
     if (input.available_only) {
       try {
@@ -363,7 +420,52 @@ export const imfGetDatabase = tool('imf_get_database', {
         );
       }
     }
-
+    let hierarchies: z.infer<typeof hierarchyReference>[] | null = null;
+    if (selectedDimension?.codelistRef) {
+      try {
+        hierarchies = await svc.fetchHierarchyParents(
+          selectedDimension.codelistRef,
+          ctx,
+          input.hierarchy_id ? undefined : HIERARCHY_ENRICHMENT_BUDGET_MS,
+        );
+      } catch (error) {
+        if (ctx.signal.aborted) throw error;
+        ctx.log.debug('Hierarchy references unavailable', { dimensionId: selectedDimension.id });
+      }
+    }
+    let hierarchy: z.infer<typeof hierarchyPage> | undefined;
+    let hierarchyTruncated = false;
+    if (input.hierarchy_id) {
+      if (hierarchies === null) throw ctx.fail('hierarchy_unavailable');
+      const matches = hierarchies.filter(
+        (ref) => ref.id === input.hierarchy_id || hierarchySelector(ref) === input.hierarchy_id,
+      );
+      const [selected] = matches;
+      if (!selected) throw ctx.fail('hierarchy_not_found');
+      if (matches.length > 1) throw ctx.fail('hierarchy_ambiguous');
+      let tree: Awaited<ReturnType<typeof svc.fetchHierarchy>>;
+      try {
+        tree = await svc.fetchHierarchy(
+          { id: selected.id, agencyId: selected.agency_id, version: selected.version },
+          ctx,
+        );
+      } catch (error) {
+        if (ctx.signal.aborted) throw error;
+        throw ctx.fail('hierarchy_unavailable');
+      }
+      const {
+        codelist: rows,
+        codelist_truncated,
+        ...counts
+      } = projectCodeRows(tree.rows, pageOptions);
+      hierarchy = { reference: tree.reference, rows, ...counts };
+      hierarchyTruncated = codelist_truncated;
+    }
+    const dimensionsToProject = hierarchy
+      ? []
+      : selectedDimension
+        ? [selectedDimension]
+        : structure.dimensions;
     const dimensions = dimensionsToProject.map((dimension) => {
       const codelistNames = new Map(dimension.codelist.map((entry) => [entry.id, entry.name]));
       const sourceEntries = availability
@@ -377,11 +479,7 @@ export const imfGetDatabase = tool('imf_get_database', {
         name: dimension.name,
         position: dimension.position,
         ...(availability ? { available_count: sourceEntries.length } : {}),
-        ...projectCodelist(sourceEntries, {
-          ...(input.codelist_filter ? { filter: input.codelist_filter } : {}),
-          ...(selectedDimension && limit !== undefined ? { limit } : {}),
-          ...(selectedDimension && input.offset !== undefined ? { offset: input.offset } : {}),
-        }),
+        ...projectCodelist(sourceEntries, pageOptions),
       };
     });
 
@@ -444,8 +542,10 @@ export const imfGetDatabase = tool('imf_get_database', {
           }
         : {}),
       ...(input.dimension_id ? { dimension_id: input.dimension_id } : {}),
+      ...(selectedDimension ? { hierarchies } : {}),
+      ...(hierarchy ? { hierarchy } : {}),
       key_format: structure.keyFormat,
-      truncated: dimensions.some((dimension) => dimension.codelist_truncated),
+      truncated: hierarchyTruncated || dimensions.some((dimension) => dimension.codelist_truncated),
       dimensions,
       source: `Source: International Monetary Fund, ${structure.name}, ${IMF_DATA_PORTAL}`,
     };
@@ -477,15 +577,18 @@ export const imfGetDatabase = tool('imf_get_database', {
     }
     if (result.codelist_filter) {
       lines.push(
-        `**Codelist filter:** \`${result.codelist_filter}\` — applied ${result.available_only ? 'after availability filtering and before the ' : 'before each '}bounded preview or selected-dimension page.`,
+        `**Codelist filter:** \`${result.codelist_filter}\` — applied before paging${result.available_only ? ' and after availability filtering' : ''}.`,
       );
     }
     if (result.dimension_id) lines.push(`**Selected dimension:** \`${result.dimension_id}\``);
     if (result.truncated) {
-      lines.push('**Truncated:** true — matching codes were omitted outside the returned page.');
+      lines.push('**Truncated:** true — matching entries were omitted outside the returned page.');
     }
     lines.push(`\n**Key format:** \`${result.key_format}\``);
-    lines.push('\n### Dimensions\n');
+    if (result.hierarchies !== undefined && result.dimension_id) {
+      lines.push(...formatHierarchy(result.hierarchies, result.hierarchy, result.dimension_id));
+    }
+    if (result.dimensions.length > 0) lines.push('\n### Dimensions\n');
 
     for (const dim of result.dimensions) {
       lines.push(`#### ${dim.id} (position ${dim.position})`);

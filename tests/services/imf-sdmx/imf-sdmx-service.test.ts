@@ -821,6 +821,11 @@ describe('ImfSdmxService.fetchDataflowStructure', () => {
     const indicator = findDim(s, 'INDICATOR');
     expect(indicator?.codelist).toHaveLength(10);
     expect(indicator?.codelist[0]).toEqual({ id: 'ECU_XDC', name: 'ECU per domestic currency' });
+    expect(indicator?.codelistRef).toEqual({
+      id: 'CL_ER_INDICATOR_PUB',
+      agencyId: 'IMF.STA',
+      version: '1.0.0',
+    });
   });
 
   it('#10 resolves every ER dimension (COUNTRY via _PUB, FREQUENCY via concept id → CL_FREQ)', async () => {
@@ -1834,6 +1839,9 @@ describe('ImfSdmxService.fetchData series attributes (#15)', () => {
     const result = await query();
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: null,
       unit: null,
       scale: null,
       decimals: null,
@@ -2026,7 +2034,7 @@ describe('ImfSdmxService.fetchData attribute id aliases (#32)', () => {
     const ctx = createMockContext({ tenantId: 'test' });
     const result = await svc.fetchData(
       'IMF.RES',
-      'WEO',
+      'TEST_FLOW',
       '9.0.0',
       'USA.NGDPD.A',
       undefined,
@@ -2336,6 +2344,9 @@ describe('ImfSdmxService.fetchData dimension-group attributes (#33)', () => {
     );
 
     expect(result.seriesAttributesByKey['USA.NGDP_RPCH.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: 'PT',
       scale: '0',
       decimals: 3,
@@ -2362,11 +2373,17 @@ describe('ImfSdmxService.fetchData dimension-group attributes (#33)', () => {
     );
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: 'USD',
       scale: '9',
       decimals: 3,
     });
     expect(result.seriesAttributesByKey['USA.NGDP_RPCH.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: 'PT',
       scale: '0',
       decimals: 3,
@@ -2544,11 +2561,17 @@ describe('ImfSdmxService.fetchData dimension-group attributes (#33)', () => {
     const result = await decode(WEO_TWO_SERIES, 'USA.NGDP_RPCH+NGDPD.A');
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: null,
       scale: '9',
       decimals: 3,
     });
     expect(result.seriesAttributesByKey['USA.NGDP_RPCH.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: null,
       scale: '0',
       decimals: 3,
@@ -2759,11 +2782,17 @@ describe('ImfSdmxService.fetchData suppressed dimension groups (#34)', () => {
     const result = await query('USA.NGDP_RPCH+NGDPD.A');
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: 'USD',
       scale: '9',
       decimals: 3,
     });
     expect(result.seriesAttributesByKey['USA.NGDP_RPCH.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: 'PT',
       scale: '0',
       decimals: 3,
@@ -2938,6 +2967,9 @@ describe('ImfSdmxService.fetchData suppressed dimension groups (#34)', () => {
     const result = await query('USA.NGDP_RPCH+NGDPD.A');
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: null,
       scale: '9',
       decimals: 3,
@@ -2967,6 +2999,9 @@ describe('ImfSdmxService.fetchData suppressed dimension groups (#34)', () => {
     const result = await query('USA.NGDP_RPCH+NGDPD.A');
 
     expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+      latest_actual_annual_data: null,
+      base_year: null,
+      country_update_date: '9/30/2025',
       unit: null,
       scale: '9',
       decimals: 3,
@@ -3189,6 +3224,9 @@ describe('ImfSdmxService.fetchData failed group probe (#62)', () => {
       // The observations and every attribute the main response did carry stand.
       expect(result.observations).toHaveLength(2);
       expect(result.seriesAttributesByKey['USA.NGDPD.A']).toEqual({
+        latest_actual_annual_data: null,
+        base_year: null,
+        country_update_date: '9/30/2025',
         unit: null,
         scale: '9',
         decimals: 3,
@@ -3949,7 +3987,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
   const DATA_URL =
     'https://api.imf.org/external/sdmx/3.0/data/dataflow/IMF.RES/WEO/9.0.0/USA.NGDP_RPCH.A';
 
-  it('sends a query with no bounds as the bare data path', async () => {
+  it('requests WEO attributes without adding period bounds', async () => {
     await svc.fetchData(
       'IMF.RES',
       'WEO',
@@ -3960,7 +3998,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
       createMockContext({ tenantId: 'test' }),
     );
 
-    expect(dataRequests()).toEqual([DATA_URL]);
+    expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all`]);
   });
 
   it('carries startPeriod and endPeriod on the data request when given', async () => {
@@ -3974,7 +4012,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
       createMockContext({ tenantId: 'test' }),
     );
 
-    expect(dataRequests()).toEqual([`${DATA_URL}?startPeriod=2018&endPeriod=2026`]);
+    expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all&startPeriod=2018&endPeriod=2026`]);
   });
 
   it('adds lastNObservations to the data request when passed', async () => {
@@ -3990,7 +4028,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
       1,
     );
 
-    expect(dataRequests()).toEqual([`${DATA_URL}?lastNObservations=1`]);
+    expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all&lastNObservations=1`]);
   });
 
   it('keeps lastNObservations off the attributes-only group probe', async () => {
@@ -4010,7 +4048,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
     const [data, probe, ...rest] = dataRequests();
     expect(rest).toEqual([]);
     expect(data).toBe(
-      `https://api.imf.org/external/sdmx/3.0/data/dataflow/IMF.RES/WEO/9.0.0/${encodeURIComponent('USA.NGDP_RPCH+NGDPD.A')}?lastNObservations=3`,
+      `https://api.imf.org/external/sdmx/3.0/data/dataflow/IMF.RES/WEO/9.0.0/${encodeURIComponent('USA.NGDP_RPCH+NGDPD.A')}?attributes=all&lastNObservations=3`,
     );
     expect(probe).toContain('attributes=series&measures=none');
     expect(probe).not.toContain('lastNObservations');
