@@ -5,9 +5,14 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { captureMcpError } from '../helpers/errors.js';
+import { captureMcpError, contractError } from '../helpers/errors.js';
 
 vi.mock('@/services/imf-sdmx/imf-sdmx-service.js', () => ({
   getImfSdmxService: vi.fn(),
@@ -1764,29 +1769,36 @@ describe('imfGetDatabase', () => {
   // -------------------------------------------------------------------------
 
   describe('#65 limit above the per-call cap', () => {
-    /** WEO's COUNTRY codelist is 344 codes (2026-10-16). */
-    const COUNTRY_CODES = Array.from({ length: 344 }, (_, index) => ({
-      id: `C${String(index).padStart(3, '0')}`,
+    /** Longer than any codelist a catalog dimension uses (`SDG` `CUST_BREAKDOWN`, 5,001, 2026-12-15). */
+    const LONG_CODELIST = Array.from({ length: 5_594 }, (_, index) => ({
+      id: `C${String(index).padStart(4, '0')}`,
       name: `Country ${index}`,
     }));
+    const serveCodes = (count: number) =>
+      mockSvc.fetchDataflowStructure.mockResolvedValue({
+        ...MOCK_STRUCTURE,
+        dimensions: [
+          {
+            id: 'COUNTRY',
+            name: 'Country',
+            position: 0,
+            codelist: LONG_CODELIST.slice(0, count),
+          },
+          ...MOCK_STRUCTURE.dimensions.slice(1),
+        ],
+      });
     const textOf = (response: Awaited<ReturnType<typeof runToolContract>>) =>
       (response.content as Array<{ text?: string }>).map((block) => block.text ?? '').join('\n');
 
     beforeEach(() => {
-      mockSvc.fetchDataflowStructure.mockResolvedValue({
-        ...MOCK_STRUCTURE,
-        dimensions: [
-          { id: 'COUNTRY', name: 'Country', position: 0, codelist: COUNTRY_CODES },
-          ...MOCK_STRUCTURE.dimensions.slice(1),
-        ],
-      });
+      serveCodes(LONG_CODELIST.length);
     });
 
-    it('serves 200 of 344 codes, echoes requested and applied limit, and names offset=200', async () => {
+    it('serves 5,250 of 5,594 codes, echoes requested and applied limit, and names offset=5250', async () => {
       const response = await runToolContract(imfGetDatabase, {
         dataflow_id: 'WEO',
         dimension_id: 'COUNTRY',
-        limit: 500,
+        limit: 5_251,
       });
       const structured = response.structuredContent as Record<string, unknown> & {
         dimensions: Array<Record<string, unknown> & { codelist: unknown[] }>;
@@ -1796,20 +1808,20 @@ describe('imfGetDatabase', () => {
       expect(response.isError).toBeFalsy();
       expect(structured).toMatchObject({
         truncated: true,
-        requested_limit: 500,
-        applied_limit: 200,
+        requested_limit: 5_251,
+        applied_limit: 5_250,
       });
-      expect(structured.dimensions[0]?.codelist).toHaveLength(200);
+      expect(structured.dimensions[0]?.codelist).toHaveLength(5_250);
       expect(structured.dimensions[0]).toMatchObject({
-        matched_count: 344,
-        returned_count: 200,
-        next_offset: 200,
+        matched_count: 5_594,
+        returned_count: 5_250,
+        next_offset: 5_250,
         codelist_truncated: true,
       });
-      expect(text).toContain('**requested_limit:** 500');
-      expect(text).toContain('**applied_limit:** 200');
+      expect(text).toContain('**requested_limit:** 5251');
+      expect(text).toContain('**applied_limit:** 5250');
       expect(text).toContain(
-        '_(more matches remain — call imf_get_database with dimension_id="COUNTRY" and offset=200; each call returns at most 200 codes)_',
+        '_(more matches remain — call imf_get_database with dimension_id="COUNTRY" and offset=5250; each call returns at most 5250 codes)_',
       );
     });
 
@@ -1817,20 +1829,20 @@ describe('imfGetDatabase', () => {
       const atCap = await runToolContract(imfGetDatabase, {
         dataflow_id: 'WEO',
         dimension_id: 'COUNTRY',
-        limit: 200,
+        limit: 5_250,
       });
       const pastCap = await runToolContract(imfGetDatabase, {
         dataflow_id: 'WEO',
         dimension_id: 'COUNTRY',
-        limit: '201',
+        limit: '5251',
       });
 
       expect(atCap.structuredContent).not.toHaveProperty('requested_limit');
       expect(atCap.structuredContent).not.toHaveProperty('applied_limit');
       expect(pastCap.structuredContent).toMatchObject({
-        requested_limit: 201,
-        applied_limit: 200,
-        dimensions: [{ returned_count: 200 }],
+        requested_limit: 5_251,
+        applied_limit: 5_250,
+        dimensions: [{ returned_count: 5_250 }],
       });
     });
 
@@ -1839,14 +1851,14 @@ describe('imfGetDatabase', () => {
         dataflow_id: 'WEO',
         dimension_id: 'COUNTRY',
         limit: 50_000,
-        offset: 200,
+        offset: 5_250,
       });
 
       expect(response.structuredContent).toMatchObject({
         truncated: true,
         requested_limit: 50_000,
-        applied_limit: 200,
-        dimensions: [{ returned_count: 144, offset: 200, matched_count: 344 }],
+        applied_limit: 5_250,
+        dimensions: [{ returned_count: 344, offset: 5_250, matched_count: 5_594 }],
       });
       expect(
         (response.structuredContent as { dimensions: Array<Record<string, unknown>> })
@@ -1854,26 +1866,147 @@ describe('imfGetDatabase', () => {
       ).not.toHaveProperty('next_offset');
     });
 
-    it('rejects limit 50,001 before any upstream call', async () => {
+    it('still requires dimension_id for a limit above the cap', () => {
+      expect(() => imfGetDatabase.input.parse({ dataflow_id: 'WEO', limit: 5_251 })).toThrow();
+    });
+
+    it.each([
+      [0, 'too_small'],
+      [-1, 'too_small'],
+      [1.5, 'invalid_type'],
+      [true, 'invalid_type'],
+    ])('still rejects limit %s as %s before any upstream call', async (limit, issueCode) => {
       const response = await runToolContract(imfGetDatabase, {
         dataflow_id: 'WEO',
         dimension_id: 'COUNTRY',
-        limit: 50_001,
+        limit: limit as number,
       });
 
-      expect(response.isError).toBe(true);
-      expect(textOf(response)).toContain('50000');
+      expect(contractError(response).data?.issues).toEqual([
+        expect.objectContaining({ code: issueCode, path: ['limit'] }),
+      ]);
       expect(mockSvc.findDataflow).not.toHaveBeenCalled();
     });
 
-    it('still requires dimension_id for a limit above the cap', () => {
-      expect(() => imfGetDatabase.input.parse({ dataflow_id: 'WEO', limit: 500 })).toThrow();
+    // -----------------------------------------------------------------------
+    // #92: a whole codelist in one call, and IMF_CLAMP_LIMITS=false
+    // -----------------------------------------------------------------------
+
+    const page = async (args: Record<string, unknown>) => {
+      const response = await runToolContract(imfGetDatabase, {
+        dataflow_id: 'WEO',
+        dimension_id: 'COUNTRY',
+        ...args,
+      });
+      const output = imfGetDatabase.output.parse(response.structuredContent);
+      return { response, dimension: output.dimensions[0]!, text: textOf(response) };
+    };
+
+    it('#92 returns all 344 WEO countries at limit 50,000, reduced but complete', async () => {
+      serveCodes(344);
+      const { response, dimension, text } = await page({ limit: 50_000 });
+
+      expect(dimension.codelist).toHaveLength(344);
+      expect(dimension).not.toHaveProperty('next_offset');
+      expect(response.structuredContent).toMatchObject({
+        truncated: false,
+        requested_limit: 50_000,
+        applied_limit: 5_250,
+      });
+      expect(text).toContain('- `C0343` — Country 343');
+      expect(text).not.toContain('more matches remain');
     });
 
-    it('advertises 50,000 as the limit maximum', () => {
-      expect(z.toJSONSchema(imfGetDatabase.input).properties?.limit).toMatchObject({
-        maximum: 50_000,
+    it('#92 returns 201 of 344 at limit 201 with no reduction fields', async () => {
+      serveCodes(344);
+      const { response, dimension } = await page({ limit: 201 });
+
+      expect(dimension).toMatchObject({ returned_count: 201, next_offset: 201 });
+      expect(response.structuredContent).not.toHaveProperty('requested_limit');
+      expect(response.structuredContent).not.toHaveProperty('applied_limit');
+    });
+
+    it('#92 returns all 5,001 codes of the longest codelist a dimension uses', async () => {
+      serveCodes(5_001);
+      const { response, dimension } = await page({ limit: 5_001 });
+
+      expect(dimension.codelist).toHaveLength(5_001);
+      expect(dimension).not.toHaveProperty('next_offset');
+      expect(response.structuredContent).not.toHaveProperty('requested_limit');
+    });
+
+    it('#92 reaches every code once, in order, by following next_offset from a reduced page', async () => {
+      const first = await page({ limit: 5_251 });
+      const second = await page({ limit: 5_251, offset: first.dimension.next_offset });
+
+      expect([...first.dimension.codelist, ...second.dimension.codelist]).toEqual(LONG_CODELIST);
+      expect(first.dimension.unfiltered_count).toBe(second.dimension.unfiltered_count);
+      expect(second.dimension).not.toHaveProperty('next_offset');
+    });
+
+    it('#92 keeps previews at 50 codes without dimension_id', async () => {
+      const response = await runToolContract(imfGetDatabase, { dataflow_id: 'WEO' });
+
+      expect(response.structuredContent).toMatchObject({
+        dimensions: [{ returned_count: 50, next_offset: 50, matched_count: 5_594 }, {}, {}],
       });
+    });
+
+    it('#92 logs one reduction per reduced call', async () => {
+      const ctx = createMockContext({ tenantId: 'test', errors: imfGetDatabase.errors });
+      for (const limit of [5_251, 5_250]) {
+        await imfGetDatabase.handler(
+          imfGetDatabase.input.parse({ dataflow_id: 'WEO', dimension_id: 'COUNTRY', limit }),
+          ctx,
+        );
+      }
+
+      expect(
+        (ctx.log as MockContextLogger).calls.filter(
+          (call) => call.msg === 'Count input reduced to its cap',
+        ),
+      ).toEqual([
+        expect.objectContaining({ data: { input: 'limit', requested: 5_251, cap: 5_250 } }),
+      ]);
+    });
+
+    it('#92 advertises no limit maximum and says a larger value is reduced', () => {
+      const limit = z.toJSONSchema(imfGetDatabase.input).properties
+        ?.limit as z.core.JSONSchema.Schema;
+
+      expect(limit).toMatchObject({ type: 'integer', minimum: 1 });
+      expect(limit).not.toHaveProperty('maximum');
+      expect(limit.description).toContain(
+        'a larger limit returns 5,250 and echoes requested_limit',
+      );
+      expect(JSON.stringify(z.toJSONSchema(imfGetDatabase.output))).toContain(
+        'bounded page of up to 5,250 entries',
+      );
+    });
+
+    it('#92 with IMF_CLAMP_LIMITS=false advertises and enforces 5,250, and promises no reduction', async () => {
+      vi.resetModules();
+      vi.stubEnv('IMF_CLAMP_LIMITS', 'false');
+      try {
+        const { imfGetDatabase: strict } = await import(
+          '@/mcp-server/tools/definitions/imf-get-database.tool.js'
+        );
+        const limit = z.toJSONSchema(strict.input).properties?.limit as z.core.JSONSchema.Schema;
+        const args = { dataflow_id: 'WEO', dimension_id: 'COUNTRY' };
+
+        expect(limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 5_250 });
+        expect(limit.description).toContain('from 1 to 5,250');
+        expect(limit.description).not.toContain('requested_limit');
+        const response = await runToolContract(strict, { ...args, limit: 5_251 });
+        expect(contractError(response).data?.issues).toEqual([
+          expect.objectContaining({ code: 'too_big', path: ['limit'] }),
+        ]);
+        expect(strict.input.parse({ ...args, limit: 5_250 }).limit).toBe(5_250);
+        expect(strict.input.parse({ ...args, limit: '' }).limit).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
     });
   });
 });

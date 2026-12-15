@@ -8,13 +8,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { areLimitsClamped } from '@/config/server-config.js';
 import {
-  CODELIST_PAGE_LIMIT_CEILING,
   CODELIST_PREVIEW_LIMIT,
   MAX_CODELIST_PAGE_LIMIT,
   projectCodelist,
   projectCodeRows,
 } from '@/mcp-server/codelist-page.js';
+import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
 import { formatHierarchy, hierarchyPage, hierarchyReference } from '@/mcp-server/hierarchy-page.js';
 import {
   blankAsUnset,
@@ -28,6 +29,9 @@ import { getImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
 const IMF_DATA_PORTAL = 'https://data.imf.org/';
 const HIERARCHY_ENRICHMENT_BUDGET_MS = 5_000;
 
+/** The page cap as descriptions print it. */
+const PAGE_CAP = MAX_CODELIST_PAGE_LIMIT.toLocaleString('en-US');
+
 export const imfGetDatabase = tool('imf_get_database', {
   description:
     "Fetch a dataflow's dimension list with a codelist preview for each dimension. " +
@@ -39,7 +43,7 @@ export const imfGetDatabase = tool('imf_get_database', {
     'A selected dimension advertises any IMF hierarchies that reference its codelist. Pass hierarchy_id to page a tree by node occurrence, including links to its parents. ' +
     'Set available_only=true to page codes the dataflow actually publishes, with series and time coverage metadata; availability filtering happens before codelist_filter and paging. ' +
     'The imf://database/{dataflow_id} resource provides the same bounded discovery summary. ' +
-    'Country codes are ISO 3-letter (USA, GBR, DEU), not ISO 2-letter (US, GB, DE). ' +
+    "Economy codes depend on the dimension, and its codelist decides: COUNTRY, COUNTERPART_COUNTRY and JURISDICTION take ISO 3-letter codes (USA, GBR, DEU — not US, GB, DE), while REF_AREA and COUNTERPART_AREA take 2-letter codes (NA_MAIN's REF_AREA lists AE, not ARE). " +
     'The key_format field shows the exact dimension order required by imf_query_dataset. ' +
     'Note: codelists enumerate the code universe, not actual coverage — valid codes can still ' +
     'return no_data if the combination has no series in this dataflow.',
@@ -75,12 +79,10 @@ export const imfGetDatabase = tool('imf_get_database', {
       hierarchy_id: blankAsUnset(z.string().trim().min(1).optional()).describe(
         'Hierarchy ID from the selected dimension, or agency:id(version) to select an exact version, e.g. IMF.RES:H_WEO_COUNTRIES(1.0.1). Requires dimension_id and cannot be combined with available_only.',
       ),
-      limit: blankAsUnsetNumber(
-        z.number().int().min(1).max(CODELIST_PAGE_LIMIT_CEILING).optional(),
-      ).describe(
-        `Entries to return from the selected dimension. Valid only with dimension_id; default ${CODELIST_PREVIEW_LIMIT}. ` +
-          `One call returns at most ${MAX_CODELIST_PAGE_LIMIT}, so a larger limit (up to ${CODELIST_PAGE_LIMIT_CEILING.toLocaleString('en-US')}) ` +
-          `returns ${MAX_CODELIST_PAGE_LIMIT}, echoes requested_limit and applied_limit, and next_offset names the rest.`,
+      limit: blankAsUnsetNumber(countInput(MAX_CODELIST_PAGE_LIMIT).optional()).describe(
+        areLimitsClamped()
+          ? `Entries to return from the selected dimension. Valid only with dimension_id; default ${CODELIST_PREVIEW_LIMIT}. One call returns at most ${PAGE_CAP}, so a larger limit returns ${PAGE_CAP} and echoes requested_limit and applied_limit. next_offset, present while matches remain, starts the next page.`
+          : `Entries to return from the selected dimension, from 1 to ${PAGE_CAP}. Valid only with dimension_id; default ${CODELIST_PREVIEW_LIMIT}. next_offset, present while matches remain, starts the next page.`,
       ),
       offset: blankAsUnsetNumber(z.number().int().min(0).optional()).describe(
         'Matching entries to skip in the selected dimension before this page. Valid only with dimension_id; default 0.',
@@ -214,7 +216,7 @@ export const imfGetDatabase = tool('imf_get_database', {
               .describe(
                 'Valid codelist codes for this dimension, or codes reported with published data when available_only is true. ' +
                   `Unselected previews show up to ${CODELIST_PREVIEW_LIMIT} entries after optional filtering. ` +
-                  'Select dimension_id and use limit/offset for a bounded page of up to 200 entries. ' +
+                  `Select dimension_id and use limit/offset for a bounded page of up to ${PAGE_CAP} entries. ` +
                   'Empty means the filter matched nothing when codelist_filter is echoed back, no coverage was reported in availability mode, ' +
                   'or the codelist could not be resolved in normal mode — see notice.',
               ),
@@ -330,13 +332,13 @@ export const imfGetDatabase = tool('imf_get_database', {
       .number()
       .optional()
       .describe(
-        `The limit requested, echoed only when it exceeded the per-call maximum of ${MAX_CODELIST_PAGE_LIMIT}.`,
+        `The limit requested, echoed only when it exceeded the per-call maximum of ${PAGE_CAP}.`,
       ),
     applied_limit: z
       .number()
       .optional()
       .describe(
-        `The limit the selected dimension's page was cut to — the per-call maximum of ${MAX_CODELIST_PAGE_LIMIT} — echoed beside requested_limit.`,
+        `The limit applied to the selected dimension's page instead — the per-call maximum of ${PAGE_CAP} — echoed beside requested_limit.`,
       ),
   },
 
@@ -398,9 +400,11 @@ export const imfGetDatabase = tool('imf_get_database', {
     }
 
     const limit =
-      input.limit === undefined ? undefined : Math.min(input.limit, MAX_CODELIST_PAGE_LIMIT);
-    if (input.limit !== undefined && input.limit > MAX_CODELIST_PAGE_LIMIT) {
-      ctx.enrich({ requested_limit: input.limit, applied_limit: MAX_CODELIST_PAGE_LIMIT });
+      input.limit === undefined
+        ? undefined
+        : applyCountCap(input.limit, MAX_CODELIST_PAGE_LIMIT, 'limit', ctx);
+    if (limit !== undefined && limit !== input.limit) {
+      ctx.enrich({ requested_limit: input.limit, applied_limit: limit });
     }
     const pageOptions = {
       ...(input.codelist_filter ? { filter: input.codelist_filter } : {}),

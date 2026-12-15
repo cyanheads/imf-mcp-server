@@ -3,7 +3,7 @@
  * @module mcp-server/dataset-key
  */
 
-import { alpha3ByAlpha2 } from '@/services/imf-sdmx/country-codes.js';
+import { alpha2ByAlpha3, alpha3ByAlpha2 } from '@/services/imf-sdmx/country-codes.js';
 import type { CodelistEntry, Dimension } from '@/services/imf-sdmx/types.js';
 
 const MAX_CODE_SUGGESTIONS = 5;
@@ -29,13 +29,15 @@ function withinOneEdit(a: string, b: string): boolean {
 }
 
 /**
- * Up to {@link MAX_CODE_SUGGESTIONS} codes nearest `code`: prefer its listed ISO counterpart, then compare
- * case-insensitively in codelist order: the codes it is a prefix of (US → USA),
- * or failing those, the codes one edit away (USB → USA).
+ * Up to {@link MAX_CODE_SUGGESTIONS} codes nearest `code`: its ISO counterpart alone when the
+ * codelist holds it (US → USA, USA → US), else, compared case-insensitively in codelist
+ * order, the codes it is a prefix of (NGDP_RPC → NGDP_RPCH), or failing those, the codes one
+ * edit away (USB → USA).
  */
 export function nearestCodes(code: string, codelist: readonly CodelistEntry[]): string[] {
   const lower = code.toLowerCase();
-  const counterpart = alpha3ByAlpha2.get(code.toUpperCase());
+  const upper = code.toUpperCase();
+  const counterpart = alpha3ByAlpha2.get(upper) ?? alpha2ByAlpha3.get(upper);
   if (counterpart) {
     const listed = resolveCode(counterpart, codelist);
     if (listed) return [listed];
@@ -48,9 +50,7 @@ export function nearestCodes(code: string, codelist: readonly CodelistEntry[]): 
 }
 
 type WholeKeys =
-  | { kind: 'exact'; key: string }
-  | { kind: 'broader'; additional: bigint }
-  | { kind: 'wildcard' };
+  { kind: 'exact'; key: string } | { kind: 'broader'; additional: bigint } | { kind: 'wildcard' };
 
 /** Prove grid equivalence by counting distinct tuples, without expanding their Cartesian product. */
 export function foldWholeKeys(key: string, dimensions: Dimension[]): WholeKeys | undefined {

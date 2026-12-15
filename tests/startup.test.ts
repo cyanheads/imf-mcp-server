@@ -36,8 +36,7 @@ function workDir(dotenv?: string): string {
 }
 
 type Startup =
-  | { kind: 'listening'; tools: string[] }
-  | { kind: 'exited'; code: number | null; stderr: string };
+  { kind: 'listening'; tools: string[] } | { kind: 'exited'; code: number | null; stderr: string };
 
 /**
  * Starts `dist/index.js` on the test runtime over stdio in `cwd`, with only
@@ -122,6 +121,7 @@ describe('startup of the built entry point', { timeout: 30_000 }, () => {
     ['a server variable', 'IMF_REQUEST_TIMEOUT_MS=abc', 'IMF_REQUEST_TIMEOUT_MS'],
     ['a server timer out of range', 'IMF_REQUEST_TIMEOUT_MS=-5', 'IMF_REQUEST_TIMEOUT_MS'],
     ['a server flag', 'IMF_ENABLE_DATAFRAME_DROP=maybe', 'IMF_ENABLE_DATAFRAME_DROP'],
+    ['the limit switch', 'IMF_CLAMP_LIMITS=maybe', 'IMF_CLAMP_LIMITS'],
     ['a framework variable', 'CANVAS_DEFAULT_ROW_LIMIT=1.5', 'CANVAS_DEFAULT_ROW_LIMIT'],
     ['the canvas provider', 'CANVAS_PROVIDER_TYPE=sqlite', 'CANVAS_PROVIDER_TYPE'],
   ])('stops startup on an invalid %s with the banner naming it', async (_label, dotenv, name) => {

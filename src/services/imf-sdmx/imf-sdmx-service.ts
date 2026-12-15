@@ -36,6 +36,11 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { normalizeHierarchy, normalizeHierarchyParents } from './imf-hierarchy.js';
+import {
+  decodeReleaseMetadata,
+  releaseAttributeList,
+  type StructureAttributes,
+} from './release-metadata.js';
 import { constraintTimeRange, sortByPeriod } from './time-period.js';
 import type {
   ArtefactRef,
@@ -61,7 +66,7 @@ import type {
 } from './types.js';
 import {
   isWeoDataflow,
-  readWeoText,
+  readLiteralText,
   WEO_GROUP_ATTRIBUTES,
   type WeoGroupAttribute,
 } from './weo-attributes.js';
@@ -74,8 +79,8 @@ const AVAILABILITY_TIMEOUT_MS = 10_000;
 
 /**
  * One tool call's budget for upstream requests, shared by every read it chains —
- * the catalog, the structure and its fallback, the data request, the
- * dimension-group probe, the latest-N re-fetch, and the availability lookups —
+ * the catalog, the structure and its fallback, the data request and the bare one
+ * after a refused attribute list, the dimension-group probe, the latest-N re-fetch, and the availability lookups —
  * and by every retry and backoff inside them. MCP SDK clients abandon a request
  * after 60 s by default, and four 30 s attempts of one read outlast that, so a
  * failure the server would have classified reached the caller as a client-side
@@ -108,6 +113,19 @@ function callBudgetSpent(): McpError {
  * valid code as uncovered.
  */
 const AVAILABILITY_CODE_CAP = 20;
+
+/**
+ * An availability constraint's `series_count` annotation, or undefined when the
+ * body carries none. Every constraint the portal publishes has one, 0 for a code
+ * or a dataflow without data, so a body without it establishes no coverage.
+ */
+function constraintSeriesCount(xml: string): number | undefined {
+  // Only this annotation's own title counts: one without a number must not take the next one's.
+  const [, rest = ''] = xml.split('id="series_count"', 2);
+  const [annotation = ''] = rest.split(/\/>|<\/com:Annotation>/, 1);
+  const count = /<com:AnnotationTitle>(\d+)<\/com:AnnotationTitle>/i.exec(annotation)?.[1];
+  return count === undefined ? undefined : Number.parseInt(count, 10);
+}
 
 /**
  * An availability constraint's time coverage, read from its `time_period_start`
@@ -156,6 +174,9 @@ const DATAFLOW_ELSEWHERE_HINT =
  * front of it says the same.
  */
 const URL_TOO_LONG_STATUSES = new Set([414, 431]);
+
+/** Largest `lastNObservations` the portal accepts: 2^31 − 1 draws an HTTP 403 page, and 2^32 + 1 an HTTP 400. */
+const MAX_PORTAL_LAST_N = 2_147_483_646;
 
 /** Codes a data request fails with when a later attempt or call can succeed. */
 const TRANSIENT_DATA_CODES = new Set([
@@ -298,12 +319,19 @@ const REFERENCE_PERIOD_SERIES_ALIASES = [
 const REFERENCE_PERIOD_OBSERVATION_ID = 'REFERENCE_PERIOD';
 
 /**
- * Position of the first alias present in a payload's series attribute
- * definitions, or -1 when the payload declares none of them. The position is
- * what indexes a series' own positional `attributes` array, so it must come
- * from the payload's own ordering rather than from the alias list.
+ * Ids the portal publishes an observation's status flag under, in the order they are
+ * read. No dataflow declares both. `CONF_STATUS` and `CONFIDENTIALITY_STATUS` are
+ * confidentiality flags, not this status.
  */
-function findSeriesAttrIndex(defs: Array<{ id: string }>, aliases: readonly string[]): number {
+const OBSERVATION_STATUS_ALIASES = ['STATUS', 'OBS_STATUS'] as const;
+
+/**
+ * Position of the first alias present in one of a payload's attribute
+ * definition lists, or -1 when the list declares none of them. The position is
+ * what indexes the positional row that list describes, so it must come from
+ * the payload's own ordering rather than from the alias list.
+ */
+function findAttrIndex(defs: Array<{ id: string }>, aliases: readonly string[]): number {
   for (const alias of aliases) {
     const idx = defs.findIndex((def) => def.id === alias);
     if (idx >= 0) return idx;
@@ -498,7 +526,7 @@ function suppressedGroupConcepts(structure: SdmxStructure | undefined): GroupedS
   const defs = structure?.attributes?.dimensionGroup ?? [];
   if (defs.length === 0) return [];
   return CODED_GROUP_CONCEPTS.filter((concept) => {
-    const def = defs[findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept])];
+    const def = defs[findAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept])];
     if (!def?.relationship?.dimensions?.length) return false;
     return (def.values?.length ?? 0) === 0;
   });
@@ -519,12 +547,12 @@ function suppressedWeoGroupConcepts(
     if (!Object.hasOwn(WEO_GROUP_ATTRIBUTES, concept)) return false;
     if (concept === 'methodology_notes' && !includeNotes) return false;
     if (!plusOnGroupDimension(key, structure, [concept])) return false;
-    const index = findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept]);
+    const index = findAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept]);
     const slots = dimensionGroupSlots(defs[index], dimensionIds);
     if (!slots || slots.some((slot) => slot < 0)) return false;
     return seriesKeys.some((seriesKey) => {
       const row = lookup?.(slots, seriesKey.split(':'));
-      return readWeoText(row?.[index]) === null;
+      return readLiteralText(row?.[index]) === null;
     });
   });
 }
@@ -538,8 +566,8 @@ function suppressedGroupDimensions(
   return new Set(
     concepts.flatMap(
       (concept) =>
-        defs[findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept])]?.relationship
-          ?.dimensions ?? [],
+        defs[findAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept])]?.relationship?.dimensions ??
+        [],
     ),
   );
 }
@@ -778,8 +806,15 @@ export class ImfSdmxService {
             headers: { Accept: 'application/json' },
             signal,
           });
-          const text = await response.text();
-          return this.parseJson<SdmxStructureResponse>(text, 'dataflow list');
+          const body = this.parseJson<SdmxStructureResponse | null>(
+            await response.text(),
+            'dataflow list',
+          );
+          const dataflows = body?.data?.dataflows;
+          if (!body || !Array.isArray(dataflows) || dataflows.length === 0) {
+            throw serviceUnavailable('IMF API response carried no dataflows (dataflow list)');
+          }
+          return body;
         },
       );
     } catch (err: unknown) {
@@ -928,7 +963,7 @@ export class ImfSdmxService {
     version: string,
     ctx: Context,
   ): Promise<DataflowStructure | undefined> {
-    const cacheKey = `imf/dsd/v2/${agencyId}/${dsdId}/${version}`;
+    const cacheKey = `imf/dsd/v3/${agencyId}/${dsdId}/${version}`;
     const cached = await ctx.state.get<DataflowStructure>(cacheKey);
     if (cached) {
       ctx.log.debug('DSD served from cache', { dsdId });
@@ -1056,7 +1091,7 @@ export class ImfSdmxService {
     version: string,
     ctx: Context,
   ): Promise<DataflowStructure | undefined> {
-    const cacheKey = `imf/dsd-fb/v2/${agencyId}/${dataflowId}/${version}`;
+    const cacheKey = `imf/dsd-fb/v3/${agencyId}/${dataflowId}/${version}`;
     const cached = await ctx.state.get<DataflowStructure>(cacheKey);
     if (cached) return cached;
 
@@ -1090,7 +1125,16 @@ export class ImfSdmxService {
   /**
    * Fetch observations for a dataflow key over a time range. No cache — always live.
    * `lastNObservations` asks the portal for each series' last N cells, null
-   * padding included; it rides the data request only, never the group probe.
+   * padding included; it rides the data request only, never the group probe. An
+   * N the portal refuses is left off, which returns every series whole: no
+   * series is that long.
+   *
+   * With the dataflow's `structure`, the request also names the attributes that
+   * carry its release dates and, with `includeMethodologyNotes`, its note (see
+   * releaseAttributeList). The portal answers HTTP 400 to a list holding an id its
+   * current structure lacks, which a structure cached for a day can, so a refused
+   * list is followed by the request without one: the release metadata is then null
+   * and marked refused, and the observations are the ones the query always had.
    */
   async fetchData(
     agencyId: string,
@@ -1103,35 +1147,50 @@ export class ImfSdmxService {
     signal?: AbortSignal,
     lastNObservations?: number,
     includeMethodologyNotes = false,
+    structure?: StructureAttributes,
   ): Promise<DataQueryResult> {
-    const queryParams = new URLSearchParams();
-    const weo = isWeoDataflow(agencyId, dataflowId);
-    if (weo) queryParams.set('attributes', 'all');
-    if (startPeriod) queryParams.set('startPeriod', startPeriod);
-    if (endPeriod) queryParams.set('endPeriod', endPeriod);
-    if (lastNObservations !== undefined) {
-      queryParams.set('lastNObservations', String(lastNObservations));
-    }
-    const qsStr = queryParams.toString();
-    const qs = qsStr ? `?${qsStr}` : '';
-
     const effectiveSignal = signal ?? ctx.signal;
-    const raw = await this.readWithRetry(
-      ctx,
-      'ImfSdmxService.fetchData',
-      effectiveSignal,
-      async (attemptSignal, timeoutMs) => {
-        const url = `${this.baseUrl}/data/dataflow/${encodeURIComponent(agencyId)}/${encodeURIComponent(dataflowId)}/${encodeURIComponent(version)}/${encodeURIComponent(key)}${qs}`;
-        ctx.log.debug('Fetching data', { agencyId, dataflowId, version, key, query: qsStr });
-        const response = await fetchWithTimeout(url, timeoutMs, ctx, {
-          headers: { Accept: 'application/json' },
-          signal: attemptSignal,
-        });
-        const text = await response.text();
-        return this.parseJson<SdmxDataResponse>(text, 'data query');
-      },
-    ).catch((err: unknown) => {
-      throw dataRequestFailure(err, effectiveSignal);
+    const request = (attributes: string | undefined) => {
+      const queryParams = new URLSearchParams();
+      if (attributes) queryParams.set('attributes', attributes);
+      if (startPeriod) queryParams.set('startPeriod', startPeriod);
+      if (endPeriod) queryParams.set('endPeriod', endPeriod);
+      if (lastNObservations !== undefined && lastNObservations <= MAX_PORTAL_LAST_N) {
+        queryParams.set('lastNObservations', String(lastNObservations));
+      }
+      const qsStr = queryParams.toString();
+      const qs = qsStr ? `?${qsStr}` : '';
+
+      return this.readWithRetry(
+        ctx,
+        'ImfSdmxService.fetchData',
+        effectiveSignal,
+        async (attemptSignal, timeoutMs) => {
+          const url = `${this.baseUrl}/data/dataflow/${encodeURIComponent(agencyId)}/${encodeURIComponent(dataflowId)}/${encodeURIComponent(version)}/${encodeURIComponent(key)}${qs}`;
+          ctx.log.debug('Fetching data', { agencyId, dataflowId, version, key, query: qsStr });
+          const response = await fetchWithTimeout(url, timeoutMs, ctx, {
+            headers: { Accept: 'application/json' },
+            signal: attemptSignal,
+          });
+          return this.parseDataResponse(await response.text(), 'data query');
+        },
+      ).catch((err: unknown) => {
+        throw dataRequestFailure(err, effectiveSignal);
+      });
+    };
+
+    const weo = isWeoDataflow(agencyId, dataflowId);
+    const releaseList =
+      weo || !structure ? undefined : releaseAttributeList(structure, includeMethodologyNotes);
+    let releaseMetadataRefused = false;
+    const raw = await request(weo ? 'all' : releaseList).catch((err: McpError) => {
+      // A 400 for the URL's length is key_too_long, which the shorter query would not change.
+      if (!releaseList || err.data?.status !== 400 || err.data.reason === 'key_too_long') throw err;
+      ctx.log.warning('Release attributes refused; requesting the data without them', {
+        dataflowId,
+      });
+      releaseMetadataRefused = true;
+      return request(undefined);
     });
 
     const probe = await this.fetchGroupAttributeOverlay(
@@ -1158,6 +1217,7 @@ export class ImfSdmxService {
         includeMethodologyNotes,
       ),
       ...(probe.unresolved ? { unresolvedAttributes: probe.unresolved } : {}),
+      ...(releaseMetadataRefused ? { releaseMetadataRefused: true as const } : {}),
     };
   }
 
@@ -1247,10 +1307,7 @@ export class ImfSdmxService {
           ...(signal ? { signal } : {}),
         },
       );
-      const probe = this.parseJson<SdmxDataResponse>(
-        await response.text(),
-        'dimension-group probe',
-      );
+      const probe = this.parseDataResponse(await response.text(), 'dimension-group probe');
       const overlay = this.buildGroupOverlay(probe, concepts);
       return overlay ? { overlay } : {};
     } catch (err: unknown) {
@@ -1304,7 +1361,7 @@ export class ImfSdmxService {
 
     const overlay: DimensionGroupOverlay = {};
     for (const concept of concepts) {
-      const attrIdx = findSeriesAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept]);
+      const attrIdx = findAttrIndex(defs, SERIES_ATTRIBUTE_ALIASES[concept]);
       const slots = dimensionGroupSlots(defs[attrIdx], slotOrder);
       if (!slots || slots.some((slot) => slot < 0 || slot >= seriesDims.length)) continue;
 
@@ -1316,7 +1373,7 @@ export class ImfSdmxService {
         if (constrained.some((slot, index) => slot !== slots[index])) continue;
 
         const value = Object.hasOwn(WEO_GROUP_ATTRIBUTES, concept)
-          ? readWeoText(row[attrIdx])
+          ? readLiteralText(row[attrIdx])
           : this.resolveAttrValue(attrIdx, row, defs);
         if (value == null) continue;
 
@@ -1469,12 +1526,11 @@ export class ImfSdmxService {
   /**
    * Parse the SDMX 2.1 availableconstraint XML response.
    * Extracts series_count annotation, cube-region com:KeyValue entries, and time annotations.
+   * Null when the body carries no series count, and so states no coverage.
    */
   private parseAvailabilityXml(xml: string): AvailabilityResult | null {
-    // series_count annotation: <com:AnnotationTitle>N</com:AnnotationTitle> following id="series_count"
-    const seriesCountMatch =
-      /id="series_count"[^>]*>[\s\S]*?<com:AnnotationTitle>(\d+)<\/com:AnnotationTitle>/i.exec(xml);
-    const series_count = seriesCountMatch ? parseInt(seriesCountMatch[1] ?? '0', 10) : 0;
+    const series_count = constraintSeriesCount(xml);
+    if (series_count === undefined) return null;
 
     // Cube region KeyValues: <com:KeyValue id="DIMENSION"> <com:Value>CODE</com:Value> ... </com:KeyValue>
     const available_codes: Record<string, AvailabilityDimension> = {};
@@ -1503,10 +1559,8 @@ export class ImfSdmxService {
 
   /** Parse an uncapped dataflow-wide availability constraint for discovery. */
   private parseDataflowAvailabilityXml(xml: string): DataflowAvailabilityResult | null {
-    const seriesCountMatch =
-      /id="series_count"[^>]*>[\s\S]*?<com:AnnotationTitle>(\d+)<\/com:AnnotationTitle>/i.exec(xml);
-    if (!seriesCountMatch) return null;
-    const series_count = Number.parseInt(seriesCountMatch[1] ?? '0', 10);
+    const series_count = constraintSeriesCount(xml);
+    if (series_count === undefined) return null;
 
     const availableCodes = new Map<string, Set<string>>();
     for (const kvMatch of xml.matchAll(
@@ -1616,7 +1670,9 @@ export class ImfSdmxService {
     const dsd = dsds[0];
     if (!dsd) return;
 
+    // Every IMF structure has dimensions. One without them could not check a key.
     const dimList = dsd.dataStructureComponents?.dimensionList?.dimensions ?? [];
+    if (dimList.length === 0) return;
 
     // IMF SDMX 3.0 uses `position` (SDMX 3.0 spec); legacy used `keyPosition`.
     const sorted = [...dimList].sort(
@@ -1718,6 +1774,8 @@ export class ImfSdmxService {
      * stand. Either way fetchDataflowStructure() pins the flow's identity on top.
      */
     const df = dataflows.find((f) => f.id === id);
+    const { attributes, metadataAttributeUsages } =
+      dsd.dataStructureComponents?.attributeList ?? {};
     const name = dsd.names?.en ?? df?.names?.en ?? id;
     const description = dsd.descriptions?.en ?? df?.descriptions?.en;
 
@@ -1730,6 +1788,10 @@ export class ImfSdmxService {
       ...(description ? { description } : {}),
       keyFormat,
       dimensions,
+      attributeIds: (attributes ?? []).map((attribute) => attribute.id),
+      datasetAttributeIds: (metadataAttributeUsages ?? [])
+        .filter(({ attributeRelationship }) => attributeRelationship.none)
+        .map(({ metadataAttributeReference }) => metadataAttributeReference),
     };
   }
 
@@ -1756,19 +1818,19 @@ export class ImfSdmxService {
     const obsAttrs = structure?.attributes?.observation ?? [];
     const groupAttrs = structure?.attributes?.dimensionGroup ?? [];
 
-    // Observation attributes read per observation: STATUS, and the observation's
-    // own reference period.
-    const statusObsIdx = obsAttrs.findIndex((a) => a.id === 'STATUS');
+    // Observation attributes read per observation: its status, and its own
+    // reference period.
+    const statusObsIdx = findAttrIndex(obsAttrs, OBSERVATION_STATUS_ALIASES);
     const statusCodes = obsAttrs[statusObsIdx]?.values;
     const refPeriodObsIdx = obsAttrs.findIndex((a) => a.id === REFERENCE_PERIOD_OBSERVATION_ID);
     const refPeriodObsCodes = obsAttrs[refPeriodObsIdx]?.values;
 
     // Find attribute indices in series attributes, across every id the portal
     // spells each attribute with (see SERIES_ATTRIBUTE_ALIASES).
-    const unitIdx = findSeriesAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.unit);
-    const scaleIdx = findSeriesAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.scale);
-    const decimalsIdx = findSeriesAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.decimals);
-    const refPeriodIdx = findSeriesAttrIndex(seriesAttrs, REFERENCE_PERIOD_SERIES_ALIASES);
+    const unitIdx = findAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.unit);
+    const scaleIdx = findAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.scale);
+    const decimalsIdx = findAttrIndex(seriesAttrs, SERIES_ATTRIBUTE_ALIASES.decimals);
+    const refPeriodIdx = findAttrIndex(seriesAttrs, REFERENCE_PERIOD_SERIES_ALIASES);
     const refPeriodCodes = seriesAttrs[refPeriodIdx]?.values;
 
     // Series-level dimensions for decoding the colon-separated series key ("0:0:0").
@@ -1780,9 +1842,9 @@ export class ImfSdmxService {
      * disjoint by construction — a DSD declares each attribute at one
      * relationship — so an id resolved here is one the series list does not carry.
      */
-    const groupUnitIdx = findSeriesAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.unit);
-    const groupScaleIdx = findSeriesAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.scale);
-    const groupDecimalsIdx = findSeriesAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.decimals);
+    const groupUnitIdx = findAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.unit);
+    const groupScaleIdx = findAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.scale);
+    const groupDecimalsIdx = findAttrIndex(groupAttrs, SERIES_ATTRIBUTE_ALIASES.decimals);
     const groupSlotOrder = [...seriesDims, ...obsDims].map((dim) => dim.id);
     const groupUnitSlots = dimensionGroupSlots(groupAttrs[groupUnitIdx], groupSlotOrder);
     const groupScaleSlots = dimensionGroupSlots(groupAttrs[groupScaleIdx], groupSlotOrder);
@@ -1799,7 +1861,7 @@ export class ImfSdmxService {
       const concepts = Object.keys(WEO_GROUP_ATTRIBUTES) as WeoGroupAttribute[];
       for (const concept of concepts) {
         if (concept === 'methodology_notes' && !includeMethodologyNotes) continue;
-        const index = findSeriesAttrIndex(groupAttrs, WEO_GROUP_ATTRIBUTES[concept]);
+        const index = findAttrIndex(groupAttrs, WEO_GROUP_ATTRIBUTES[concept]);
         const slots = dimensionGroupSlots(groupAttrs[index], groupSlotOrder);
         if (slots?.every((slot) => slot >= 0 && slot < seriesDims.length)) {
           weoGroupPositions.set(concept, { index, slots });
@@ -1909,13 +1971,13 @@ export class ImfSdmxService {
           const position = weoGroupPositions.get(concept);
           if (!position) return null;
           return (
-            readWeoText(groupRowOf(position.slots, seriesKeyParts)[position.index]) ??
+            readLiteralText(groupRowOf(position.slots, seriesKeyParts)[position.index]) ??
             overlayValueOf(concept, seriesCodeParts)
           );
         };
         decodedAttributes.latest_actual_annual_data = groupText('latest_actual_annual_data');
         decodedAttributes.base_year = groupText('base_year');
-        decodedAttributes.country_update_date = readWeoText(attrs[countryUpdateIndex]);
+        decodedAttributes.country_update_date = readLiteralText(attrs[countryUpdateIndex]);
         if (includeMethodologyNotes) {
           decodedAttributes.methodology_notes = groupText('methodology_notes');
         }
@@ -1941,12 +2003,12 @@ export class ImfSdmxService {
         const value = rawValue != null && rawValue !== '' ? parseFloat(String(rawValue)) : null;
 
         /**
-         * STATUS resolves the way series attributes do: through the definition's
-         * `values` when it has them, and as the literal the cell carries when it
-         * does not. Every dataflow checked that declares STATUS ships it uncoded
-         * (`[null, null, 0, "T"]`), so reading only the coded form reported
-         * `null` for every flag. The observation's reference period resolves the
-         * same way, and is never filled in from the series row.
+         * The status resolves the way series attributes do: through the
+         * definition's `values` when it has them, and as the literal the cell
+         * carries when it does not. Both forms are published: `STATUS` ships
+         * uncoded (`[null, null, 0, "T"]`), `NA_MAIN` and `SDG` ship a coded
+         * `OBS_STATUS`. The observation's reference period resolves the same way,
+         * and is never filled in from the series row.
          */
         const status = codeOrLiteral(
           statusObsIdx >= 0 ? obsValues?.[statusObsIdx + 1] : undefined,
@@ -1967,13 +2029,14 @@ export class ImfSdmxService {
       }
     }
 
-    const publicationIndex = weo
-      ? (structure?.attributes?.dataSet?.findIndex(({ id }) => id === 'PUBLICATION_DATE') ?? -1)
-      : -1;
     return {
       dataflowId,
       key,
-      ...(weo ? { publicationDate: readWeoText(dataset?.attributes?.[publicationIndex]) } : {}),
+      ...decodeReleaseMetadata(
+        structure?.attributes?.dataSet,
+        dataset?.attributes,
+        includeMethodologyNotes,
+      ),
       ...(startPeriod ? { startPeriod } : {}),
       ...(endPeriod ? { endPeriod } : {}),
       // Oldest period first, across frequencies — the order every consumer's prefix assumes.
@@ -2020,6 +2083,23 @@ export class ImfSdmxService {
     attrDefs: Array<{ id: string; values?: Array<{ id: string; name?: string }> }>,
   ): number | null {
     return toDecimals(this.resolveAttrValue(attrIdx, attrValues, attrDefs));
+  }
+
+  /**
+   * A data response a reader can decode: a first dataset, and the structure it
+   * points to with the dimensions that name its rows. The portal sends all of
+   * them on every answer, an empty one included, whose dataset only lacks its
+   * `series`. A body without one is an upstream failure, so this throws the
+   * transient error `withRetry` repeats.
+   */
+  private parseDataResponse(text: string, context: string): SdmxDataResponse {
+    const body = this.parseJson<SdmxDataResponse | null>(text, context);
+    const dataset = body?.data?.dataSets?.[0];
+    const dimensions = dataset && body?.data?.structures?.[dataset.structure ?? 0]?.dimensions;
+    if (!body || !dimensions?.series?.length || !dimensions.observation?.length) {
+      throw serviceUnavailable(`IMF API response carried no SDMX data (${context})`);
+    }
+    return body;
   }
 
   private parseJson<T>(text: string, context: string): T {

@@ -19,9 +19,23 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema, type ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
+import { areLimitsClamped } from '@/config/server-config.js';
+import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
 import { foldWholeKeys, nearestCodes, resolveCode } from '@/mcp-server/dataset-key.js';
 import { requiresLiteralLabel, tableCell } from '@/mcp-server/markdown-table.js';
-import { blankAsUnset, blankAsUnsetNumber } from '@/mcp-server/optional-input.js';
+import {
+  DEFAULT_MISSING_SERIES_LIMIT,
+  findMissingSeries,
+  formatMissingSeries,
+  MAX_MISSING_SERIES_LIMIT,
+  type MissingSeries,
+  observedRange,
+} from '@/mcp-server/missing-series.js';
+import {
+  blankAsUnset,
+  blankAsUnsetBoolean,
+  blankAsUnsetNumber,
+} from '@/mcp-server/optional-input.js';
 import { codeLabelSchema, seriesCodeLabels } from '@/mcp-server/series-code-labels.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
@@ -33,7 +47,7 @@ import type {
   SeriesAttributes,
   UnresolvedGroupAttributes,
 } from '@/services/imf-sdmx/types.js';
-import { WEO_GROUP_ATTRIBUTES } from '@/services/imf-sdmx/weo-attributes.js';
+import { isWeoDataflow, WEO_GROUP_ATTRIBUTES } from '@/services/imf-sdmx/weo-attributes.js';
 
 const weoFields = {
   latest_actual_annual_data: z
@@ -69,6 +83,17 @@ function weoMetadata(attributes: SeriesAttributes | undefined, includeNotes: boo
     country_update_date: attributes?.country_update_date ?? null,
     ...(includeNotes ? { methodology_notes: attributes?.methodology_notes ?? null } : {}),
   };
+}
+
+/**
+ * The notice for a query whose release metadata the portal refused to name
+ * (`releaseMetadataRefused`): a null here is then unknown, not unpublished.
+ */
+function releaseMetadataRefusedNotice(includeNotes: boolean): string {
+  const fields = includeNotes
+    ? 'publication_date, update_date and dataset_methodology_notes'
+    : 'publication_date and update_date';
+  return `The IMF portal refused the request for this dataflow's release metadata, so it could not be read: ${fields} are null here but may be published. The observations are unaffected.`;
 }
 
 /** Serialized result size above which auto mode attempts to stage on DataCanvas. */
@@ -154,12 +179,14 @@ function isNullPadding(obs: Observation): boolean {
 }
 
 /**
- * Largest `last_n_observations` accepted. N past a series' length returns
- * the series whole, so this ceiling guards only against absurd input.
- * The portal answers `lastNObservations` up to 2,147,483,646 (2^31 − 1 draws an
- * HTTP 403), so every accepted N can be forwarded.
+ * Largest `last_n_observations` accepted when `IMF_CLAMP_LIMITS=false`. It is
+ * never a cap: N selects, and one past a series' length returns the series
+ * whole, so by default any whole number from 1 is accepted as given.
  */
-const MAX_LAST_N_OBSERVATIONS = 1_000_000;
+const STRICT_MAX_LAST_N_OBSERVATIONS = 1_000_000;
+
+/** The missing-series page cap as descriptions print it. */
+const MISSING_SERIES_CAP_TEXT = MAX_MISSING_SERIES_LIMIT.toLocaleString('en-US');
 
 /**
  * Whether a `lastNObservations` response may be missing real rows. The portal
@@ -298,137 +325,6 @@ function periodInRange(
   return true;
 }
 
-/**
- * Earliest and latest period labels present in an observation set, ordered by
- * the dates they name rather than by string. Reported when a period filter
- * empties an otherwise non-empty response, so the caller can see the window the
- * data actually occupies.
- */
-function observedRange(observations: Observation[]): { first: string; last: string } {
-  let first: string | undefined;
-  let last: string | undefined;
-  let earliest = Number.POSITIVE_INFINITY;
-  let latest = Number.NEGATIVE_INFINITY;
-
-  for (const obs of observations) {
-    const span = periodSpan(obs.time_period);
-    if (!span) continue;
-    if (span.lo < earliest) {
-      earliest = span.lo;
-      first = obs.time_period;
-    }
-    if (span.hi > latest) {
-      latest = span.hi;
-      last = obs.time_period;
-    }
-  }
-
-  // No label parsed — fall back to the service's period-span ordering.
-  return {
-    first: first ?? observations[0]?.time_period ?? '',
-    last: last ?? observations[observations.length - 1]?.time_period ?? '',
-  };
-}
-
-/** Most requested series `missing_series` lists; `missing_series_count` carries the total. */
-const MISSING_SERIES_CAP = 20;
-
-/** A requested series that returned no observation, with the reason a query for it alone gives. */
-interface MissingSeries {
-  /** Present with `no_data_in_range`: the window the series' own observations span. */
-  available_range?: { first: string; last: string };
-  reason: 'no_data' | 'no_data_in_range';
-  series_key: string;
-}
-
-/**
- * The requested series a `+` key named that came back empty, listed up to
- * MISSING_SERIES_CAP in key order, and how many there are in all — or undefined
- * when none is missing.
- *
- * A requested series is one cell of the product of each position's members,
- * a `*` position staying `*`. A cell is returned when an observation in
- * `returned` (the full result before any staged preview) carries its code at
- * every literal position. Each returned series lands in exactly one cell, so
- * the total missing is the cell count less the returned cells, and walking the
- * cells in key order stops at the cap after visiting at most the returned cells
- * plus the cap — a wide key is counted, never expanded.
- *
- * A cell is `no_data_in_range` when `unfiltered` (the result before the range
- * filter, padding already dropped) holds observations for it, and `no_data`
- * when it holds none: the same split the single-series errors make.
- *
- * A key with one cell is skipped: the result is non-empty, so it was returned.
- */
-function findMissingSeries(
-  keyMembers: string[][],
-  returned: Observation[],
-  unfiltered: Observation[],
-): { count: number; listed: MissingSeries[] } | undefined {
-  if (keyMembers.every((members) => members.length === 1)) return;
-
-  const memberSets = keyMembers.map((members) => new Set(members));
-  const cellOf = (seriesKey: string): string | undefined => {
-    const codes = seriesKey.split('.');
-    const cell = keyMembers.map((members, position) =>
-      members[0] === '*' ? '*' : codes[position],
-    );
-    return cell.every((code, position) => code !== undefined && memberSets[position]?.has(code))
-      ? cell.join('.')
-      : undefined;
-  };
-
-  const returnedSeries = new Set(returned.map((obs) => obs.series_key));
-  const returnedCells = new Set<string>();
-  for (const seriesKey of returnedSeries) {
-    const cell = cellOf(seriesKey);
-    if (cell) returnedCells.add(cell);
-  }
-  const cellCount = keyMembers.reduce((product, members) => product * members.length, 1);
-  const count = cellCount - returnedCells.size;
-  if (count === 0) return;
-
-  const outOfRange = new Map<string, Observation[]>();
-  for (const obs of unfiltered) {
-    if (returnedSeries.has(obs.series_key)) continue;
-    const cell = cellOf(obs.series_key);
-    if (!cell) continue;
-    const rows = outOfRange.get(cell);
-    if (rows) rows.push(obs);
-    else outOfRange.set(cell, [obs]);
-  }
-
-  const listed: MissingSeries[] = [];
-  const digits = keyMembers.map(() => 0);
-  while (listed.length < MISSING_SERIES_CAP) {
-    const cell = digits.map((digit, position) => keyMembers[position]?.[digit]).join('.');
-    if (!returnedCells.has(cell)) {
-      const observed = outOfRange.get(cell);
-      listed.push(
-        observed
-          ? {
-              series_key: cell,
-              reason: 'no_data_in_range',
-              available_range: observedRange(observed),
-            }
-          : { series_key: cell, reason: 'no_data' },
-      );
-    }
-    // Advance like an odometer, the last position fastest, so cells run in key order.
-    let position = digits.length - 1;
-    for (; position >= 0; position--) {
-      const next = (digits[position] ?? 0) + 1;
-      if (next < (keyMembers[position]?.length ?? 0)) {
-        digits[position] = next;
-        break;
-      }
-      digits[position] = 0;
-    }
-    if (position < 0) break;
-  }
-  return { count, listed };
-}
-
 /** A failed attribute recovery, as `unresolved_attributes` reports it. */
 interface UnresolvedAttributes {
   concepts: GroupedSeriesAttribute[];
@@ -463,14 +359,16 @@ interface QueryDatasetResult {
   code_labels: Array<z.infer<typeof codeLabelSchema>>;
   codes_table_name?: string | undefined;
   dataflow_id: string;
+  dataset_methodology_notes?: string | null | undefined;
   end_period?: string;
   key: string;
   last_n_observations?: number;
   missing_series?: MissingSeries[];
   missing_series_count?: number;
+  missing_series_next_offset?: number;
   observation_count: number;
   observations: Observation[];
-  publication_date?: string | null | undefined;
+  publication_date: string | null;
   retrieval_guidance?: string;
   series_attributes: SeriesAttributes;
   /** Distinct series in the result, present only when a staged `series_metadata` is cut. */
@@ -482,6 +380,7 @@ interface QueryDatasetResult {
   table_name?: string;
   truncated: boolean;
   unresolved_attributes?: UnresolvedAttributes;
+  update_date: string | null;
 }
 
 /**
@@ -540,6 +439,9 @@ function formatQueryDataset(result: QueryDatasetResult) {
 function renderQueryDataset(result: QueryDatasetResult): string {
   const lines: string[] = [];
   lines.push(`## IMF Data: ${result.dataflow_id} — \`${result.key}\``);
+  lines.push(
+    `**Publication date:** ${tableCell(result.publication_date)} | **Update date:** ${tableCell(result.update_date)}`,
+  );
 
   const period = periodLabel(result.start_period, result.end_period);
   if (period) lines.push(`**Period:** ${period}`);
@@ -582,8 +484,18 @@ function renderQueryDataset(result: QueryDatasetResult): string {
     lines.push(`**Series:** ${primaryMeta}`);
   }
 
-  if (result.publication_date !== undefined) {
-    lines.push(`**WEO publication date:** ${result.publication_date ?? '—'}`);
+  if (result.dataset_methodology_notes !== undefined) {
+    const { dataset_methodology_notes } = result;
+    lines.push(
+      '\n**Dataset methodology notes**\n',
+      '```json',
+      JSON.stringify({ dataset_methodology_notes }, null, 2),
+      '```',
+    );
+  }
+
+  // Only a WEO series carries these fields, null or not.
+  if (result.series_attributes.latest_actual_annual_data !== undefined) {
     const primary = weoMetadata(
       result.series_attributes,
       result.series_attributes.methodology_notes !== undefined,
@@ -601,21 +513,13 @@ function renderQueryDataset(result: QueryDatasetResult): string {
   );
 
   if (result.missing_series && result.missing_series_count !== undefined) {
-    const listed = result.missing_series.length;
-    const total = result.missing_series_count;
-    const extent =
-      listed < total ? `${listed} of ${total} listed, in key order` : `${total}, in key order`;
     lines.push(
-      `\n**Requested series with no observations** — ${extent}; the reason is the error a query for that series alone returns\n`,
+      ...formatMissingSeries(
+        result.missing_series,
+        result.missing_series_count,
+        result.missing_series_next_offset,
+      ),
     );
-    lines.push('| Series Key | Reason | Data Spans |');
-    lines.push('|:-----------|:-------|:-----------|');
-    for (const missing of result.missing_series) {
-      const span = missing.available_range
-        ? `${tableCell(missing.available_range.first)} – ${tableCell(missing.available_range.last)}`
-        : '—';
-      lines.push(`| ${tableCell(missing.series_key)} | ${missing.reason} | ${span} |`);
-    }
   }
 
   if (result.unresolved_attributes) {
@@ -675,15 +579,18 @@ function renderQueryDataset(result: QueryDatasetResult): string {
 }
 
 /**
- * Measure the exact success envelope mcp-ts-core emits: validated
- * domain output in structuredContent, formatter blocks in content[], and the
- * optional notice enrichment as both a merged field and a trailer block.
+ * Measure the exact success envelope mcp-ts-core emits, less the missing-series
+ * page: validated domain output in structuredContent, formatter blocks in
+ * content[], and the optional notice enrichment as both a merged field and a
+ * trailer block. Staging cannot shrink that page, and its size is the caller's
+ * choice, so counting it would stage a small result for a long list.
  * A contract boundary test locks this to runToolContract's production shape.
  */
 function serializedResultChars(result: QueryDatasetResult, notice?: string): number {
-  const content = formatQueryDataset(result);
+  const { missing_series, missing_series_count, missing_series_next_offset, ...measured } = result;
+  const content = formatQueryDataset(measured);
   return JSON.stringify({
-    structuredContent: { ...result, ...(notice ? { notice } : {}) },
+    structuredContent: { ...measured, ...(notice ? { notice } : {}) },
     content: notice ? [...content, { type: 'text' as const, text: `\n\n> ${notice}` }] : content,
   }).length;
 }
@@ -710,8 +617,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     'in series_metadata, since unit and scale differ between them. ' +
     'An index series also carries the reference_period it is based on (e.g. 2010A, 2010=100) exactly as published, ' +
     'on the series and, where the dataflow publishes one per observation, on each observation. ' +
+    'publication_date and update_date identify the release the values come from, since a dataflow and its vintages (COFER, COFER_2025_OCT_VINTAGE) can publish different values for one period. ' +
     'Requires imf_get_database first to obtain the correct key_format and valid dimension codes. ' +
-    'Country codes are ISO 3-letter (USA, GBR, DEU — not US, GB, DE). ' +
+    'Economy codes depend on the dimension: ISO 3-letter on COUNTRY, COUNTERPART_COUNTRY and JURISDICTION (USA, GBR, DEU — not US, GB, DE), 2-letter on REF_AREA and COUNTERPART_AREA (US in NA_MAIN and SDG). ' +
     'Key format: dot-separated codes in DSD keyPosition order (e.g. USA.NGDP_RPCH.A for WEO). ' +
     'Every position must carry a code: use + to combine codes (e.g. USA+GBR.NGDP_RPCH.A) ' +
     'and * to match every code at a position (e.g. *.NGDP_RPCH.A for all countries); * stands alone and cannot join a + list. ' +
@@ -719,8 +627,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     'an unknown code is rejected with the nearest valid codes. ' +
     'Codelists from imf_get_database enumerate the code universe, not actual coverage — ' +
     'valid codes can still return no_data if the combination has no series. ' +
-    'When a + key returns data for some requested series and none for others, missing_series names each empty one ' +
-    'with the reason a query for it alone gives (no_data or no_data_in_range). ' +
+    'When a + key returns data for some requested series and none for others, missing_series names the empty ones, ' +
+    `${DEFAULT_MISSING_SERIES_LIMIT} by default and paged with missing_series_limit and missing_series_offset, each with the reason a query for it alone gives (no_data or no_data_in_range). ` +
     'When the extra request that recovers the unit, scale, or decimals a + key suppresses fails, ' +
     'unresolved_attributes names them and how to get them. ' +
     'start_period and end_period must be valid period strings (YYYY, YYYY-SN, YYYY-QN, ' +
@@ -731,7 +639,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     'the cheap way to ask many countries for their latest figure. ' +
     'Values are in base units everywhere, staged canvas rows included: scale is the power of ten the IMF ' +
     'publishes a series in (value / 10^scale is the published figure), never a factor still to apply. ' +
-    'With DataCanvas enabled (CANVAS_PROVIDER_TYPE=duckdb), auto mode stages results over 100,000 serialized characters and previews the first 20 series and at most 100 observations. ' +
+    'With DataCanvas enabled (CANVAS_PROVIDER_TYPE=duckdb), auto mode stages results over 100,000 serialized characters, not counting missing_series, and previews the first 20 series and at most 100 observations. ' +
     'Use imf_dataframe_describe before imf_dataframe_query for SQL analysis. Inline results are complete, including when auto mode reaches the canvas cap. ' +
     'code_labels names the IMF codes in all inline series or the staged preview, and a staged lookup table holds the full dictionary.',
   annotations: {
@@ -767,7 +675,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           '(USA++GBR+USA is queried as USA+GBR, and notice says so), and the response echoes the canonical key. ' +
           "A code missing from its dimension's codelist is rejected before the query, naming the nearest valid codes. " +
           'The portal limits the request URL, so a + list of a few hundred codes is rejected as too long — use * there, or split the codes across calls. ' +
-          'Country codes are ISO 3-letter: USA not US, GBR not GB, DEU not DE.',
+          "Economy codes are the ones the dimension's codelist holds: on COUNTRY, USA not US, GBR not GB, DEU not DE; on REF_AREA and COUNTERPART_AREA, the 2-letter code, so NA_MAIN takes AE, not ARE.",
       ),
     start_period: blankAsUnset(z.string().trim().optional()).describe(
       'Start of time range (inclusive). Accepts any of YYYY (annual), ' +
@@ -783,19 +691,26 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         'end_period 2023 admits 2023-M12 and 2023-Q4. ' +
         'Observations after this period are excluded from the result.',
     ),
-    include_methodology_notes: z
-      .boolean()
-      .optional()
-      .describe(
-        'Include the full published methodology notes for each WEO series (current and vintage editions). Omit to leave notes out.',
-      ),
+    include_methodology_notes: blankAsUnsetBoolean(z.boolean().optional()).describe(
+      'Include the full published methodology notes: the note on the dataset as a whole in dataset_methodology_notes and, for WEO (current and vintage editions), the note on each series in methodology_notes. Omit to leave notes out.',
+    ),
     last_n_observations: blankAsUnsetNumber(
-      z.number().int().min(1).max(MAX_LAST_N_OBSERVATIONS).optional(),
+      countInput(STRICT_MAX_LAST_N_OBSERVATIONS).optional(),
     ).describe(
-      "Keep only each series' last N observations, an integer from 1 to 1,000,000; 1 returns each series' latest value. " +
+      `Keep only each series' last N observations, a whole number from 1${areLimitsClamped() ? '' : ` to ${STRICT_MAX_LAST_N_OBSERVATIONS.toLocaleString('en-US')}`}; 1 returns each series' latest value. ` +
         'Latest is per series: series end at different periods, and a WEO series ends in its projection years (e.g. 2031), ' +
         'so set end_period to stop at a past year. With start_period or end_period, the last N inside that range. ' +
         'A series with fewer than N observations is returned whole. Omit to return every observation.',
+    ),
+    missing_series_limit: blankAsUnsetNumber(
+      countInput(MAX_MISSING_SERIES_LIMIT).default(DEFAULT_MISSING_SERIES_LIMIT),
+    ).describe(
+      areLimitsClamped()
+        ? `Entries of missing_series to return. Default ${DEFAULT_MISSING_SERIES_LIMIT}; one call returns at most ${MISSING_SERIES_CAP_TEXT}, so a larger value returns ${MISSING_SERIES_CAP_TEXT} and echoes missing_series_requested_limit and missing_series_applied_limit. Each further page repeats the query, so to read a long list set this to missing_series_count. It changes neither the observations nor whether the result is staged.`
+        : `Entries of missing_series to return, from 1 to ${MISSING_SERIES_CAP_TEXT}. Default ${DEFAULT_MISSING_SERIES_LIMIT}. Each further page repeats the query, so to read a long list set this to missing_series_count, or to ${MISSING_SERIES_CAP_TEXT} when there are more. It changes neither the observations nor whether the result is staged.`,
+    ),
+    missing_series_offset: blankAsUnsetNumber(z.number().int().min(0).default(0)).describe(
+      'Missing series to skip, in key order, before the first missing_series entry. Default 0. Pass missing_series_next_offset with the same query to read the next page.',
     ),
     canvas_id: blankAsUnset(CanvasIdSchema.optional()).describe(
       'Existing canvas ID to accumulate results into across multiple queries. ' +
@@ -861,7 +776,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
               .string()
               .nullable()
               .describe(
-                'Observation status flag exactly as the dataflow publishes it, e.g. T, B, C, or NA; ' +
+                'Observation status flag exactly as the dataflow publishes it, e.g. A, T, B, C, or NA; ' +
                   'null when the observation carries none. The flags are not a shared vocabulary across dataflows. ' +
                   'A null value with no status, or whose only status is the not-available marker NA or n.a. (any letter case), is omitted as padding; ' +
                   'a null value with any other status is returned.',
@@ -888,9 +803,24 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     publication_date: z
       .string()
       .nullable()
+      .describe(
+        'When the IMF published the release these observations come from, exactly as published: a UTC timestamp, e.g. 2026-09-30T13:00:00Z. ' +
+          'Null when the dataflow publishes none, or when notice says the release metadata could not be read.',
+      ),
+    update_date: z
+      .string()
+      .nullable()
+      .describe(
+        "The IMF's update date for the dataset these observations come from, in the form of publication_date. Null when the dataflow publishes none, whether or not it has a publication_date, or when notice says the release metadata could not be read. The two are equal on some dataflows.",
+      ),
+    dataset_methodology_notes: z
+      .string()
+      .nullable()
       .optional()
       .describe(
-        'IMF publication date for a WEO edition. Null when unknown. Omitted for other dataflows.',
+        'The full English note the IMF attaches to the dataset as a whole, which can explain a revision or a break between releases. Present only with include_methodology_notes. ' +
+          'Null when the dataset carries no note of its own: some dataflows attach notes to each country instead (QNEA, ANEA), which this field does not cover. ' +
+          'Also null when notice says the release metadata could not be read.',
       ),
     series_attributes: z
       .object({
@@ -1029,15 +959,22 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       )
       .optional()
       .describe(
-        'Requested series of a + key that returned no observation while others did, in key order, at most 20. ' +
+        'Requested series of a + key that returned no observation while others did, in key order: the page missing_series_limit and missing_series_offset select. ' +
           'A requested series is each combination of the codes listed at every position. ' +
-          'Counted over the full result, so a series left out of a truncated preview is not listed. Absent when every requested series returned.',
+          'Counted over the full result, so a series left out of a truncated preview is not listed. ' +
+          'Empty when missing_series_offset is past the last one. Absent when every requested series returned.',
       ),
     missing_series_count: z
       .number()
       .optional()
       .describe(
-        'How many requested series returned no observation — the full count when missing_series stops at 20. Present with missing_series.',
+        'How many requested series returned no observation in all, whichever page of them missing_series holds. Present with missing_series.',
+      ),
+    missing_series_next_offset: z
+      .number()
+      .optional()
+      .describe(
+        'The missing_series_offset of the next page. Present only while missing series remain after this one.',
       ),
     observation_count: z
       .number()
@@ -1249,8 +1186,22 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       .optional()
       .describe(
         'Populated when empty or duplicate + members were dropped from key (naming each position and the key queried), ' +
-          'or when a period bound was set but some observations carry a time_period label the range filter does not recognize; ' +
-          'both texts appear when both apply. Composes with retrieval_guidance, staged or not, when both apply.',
+          'when the portal refused the request for the release metadata, ' +
+          'when a period bound was set but some observations carry a time_period label the range filter does not recognize, ' +
+          'or when missing_series_offset is past the last missing series; ' +
+          'every text that applies appears. Composes with retrieval_guidance, staged or not, when both apply.',
+      ),
+    missing_series_requested_limit: z
+      .number()
+      .optional()
+      .describe(
+        `The missing_series_limit requested, echoed only when it exceeded the per-call maximum of ${MISSING_SERIES_CAP_TEXT} and missing_series is present.`,
+      ),
+    missing_series_applied_limit: z
+      .number()
+      .optional()
+      .describe(
+        `The limit applied to missing_series instead — the per-call maximum of ${MISSING_SERIES_CAP_TEXT} — echoed beside missing_series_requested_limit.`,
       ),
   },
 
@@ -1490,7 +1441,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
 
     /**
      * Every notice the response carries, composed into the one `notice` slot in
-     * the order they arise. The composed text counts toward automatic placement.
+     * the order they arise. All but the one `missing_series_offset` draws count
+     * toward automatic placement.
      */
     const notices: string[] = [];
     if (whole)
@@ -1527,7 +1479,12 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     // Fetch data
     // Preserve the service's actual McpError code, reason, retryability, and
     // cause. A data-request failure is not evidence that the DSD was unavailable.
-    const fetchObservations = (lastNObservations: number | undefined) =>
+    const includeNotes = input.include_methodology_notes === true;
+    /** `attributes` is the structure whose release metadata to ask for, or undefined to ask for none. */
+    const fetchObservations = (
+      lastNObservations: number | undefined,
+      attributes: typeof structure | undefined,
+    ) =>
       svc
         .fetchData(
           dataflow.agencyId,
@@ -1539,7 +1496,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           ctx,
           ctx.signal,
           lastNObservations,
-          ...(input.include_methodology_notes ? ([true] as const) : []),
+          includeNotes,
+          attributes,
         )
         .catch((err: unknown) => {
           if (err instanceof McpError && err.data?.reason === 'key_too_long') throw keyTooLong();
@@ -1556,15 +1514,22 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      */
     const lastN = input.last_n_observations;
     const forwardedN = input.start_period || input.end_period ? undefined : lastN;
-    let queryResult = await fetchObservations(forwardedN);
+    let queryResult = await fetchObservations(forwardedN, structure);
+    let { releaseMetadataRefused } = queryResult;
     if (forwardedN !== undefined && paddingHidesRows(queryResult.observations, forwardedN)) {
       ctx.log.debug('lastNObservations response carried null padding; re-fetching in full', {
         dataflowId,
         key,
         lastN: forwardedN,
       });
-      queryResult = await fetchObservations(undefined);
+      // A list the portal has just refused is not sent to it again.
+      queryResult = await fetchObservations(
+        undefined,
+        releaseMetadataRefused ? undefined : structure,
+      );
+      releaseMetadataRefused ??= queryResult.releaseMetadataRefused;
     }
+    if (releaseMetadataRefused) notices.push(releaseMetadataRefusedNotice(includeNotes));
     const nonPaddingObservations = queryResult.observations.filter((obs) => !isNullPadding(obs));
 
     // Apply period filter server-side (startSpan / endSpan validated at handler top).
@@ -1680,7 +1645,11 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           `The combination is wrong — '${firstCode}' has ${availability.series_count} series but not for this key. ` +
           `Available codes: ${dimLines}.${timeLine}`;
       } else {
+        // The static recovery reads availability context, which this error has none of.
         noDataMsg = `No data returned for key '${key}' in dataflow '${dataflowId}'`;
+        recoveryHint =
+          `Coverage could not be checked: the IMF availability lookup did not return a usable answer, so whether the code or the combination has no data is unknown. ` +
+          `Retry the query, or call imf_get_database for '${dataflowId}' with available_only=true to list the codes that have data.`;
       }
 
       throw ctx.fail('no_data', noDataMsg, {
@@ -1715,8 +1684,35 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         notices.push(unparseablePeriodNotice(unrecognized.length, samples));
       }
     }
-    const notice = notices.length > 0 ? notices.join(' ') : undefined;
-    if (notice) ctx.enrich.notice(notice);
+    /** The notice text automatic placement measures, before the missing-series page can add to it. */
+    const measuredNotice = notices.join(' ');
+
+    /**
+     * Requested series the portal left out of a + key's response, named over
+     * the full result before choosing its inline or staged placement.
+     */
+    const missingLimit = applyCountCap(
+      input.missing_series_limit,
+      MAX_MISSING_SERIES_LIMIT,
+      'missing_series_limit',
+      ctx,
+    );
+    const missing = findMissingSeries(keyMembers, filteredObservations, nonPaddingObservations, {
+      limit: missingLimit,
+      offset: input.missing_series_offset,
+    });
+    if (missing && missingLimit !== input.missing_series_limit) {
+      ctx.enrich({
+        missing_series_requested_limit: input.missing_series_limit,
+        missing_series_applied_limit: missingLimit,
+      });
+    }
+    if (missing?.listed.length === 0) {
+      notices.push(
+        `missing_series_offset ${input.missing_series_offset} is past the end of the ${missing.count} requested series with no observations; request a smaller offset to list them.`,
+      );
+    }
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     /**
      * Attributes belong to a series, not to a query. Everything downstream — the
@@ -1725,8 +1721,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * The flat fallback covers a series the upstream payload described no
      * attributes for.
      */
-    const weo = queryResult.publicationDate !== undefined;
-    const includeNotes = input.include_methodology_notes === true;
+    const weo = isWeoDataflow(dataflow.agencyId, dataflowId);
     const seriesKeys = [...new Set(selectedObservations.map((obs) => obs.series_key))];
     const weoAttributesBySeries = new Map<string, SeriesAttributes>();
     const attributesFor = (seriesKey: string): SeriesAttributes => {
@@ -1775,12 +1770,6 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       : queryResult.seriesAttributes;
 
     /**
-     * Requested series the portal left out of a + key's response, named over
-     * the full result before choosing its inline or staged placement.
-     */
-    const missing = findMissingSeries(keyMembers, filteredObservations, nonPaddingObservations);
-
-    /**
      * Attributes the recovery request failed to bring back, counted over the
      * series still null for one of them. A failure the decode has nothing left
      * null for is no failure the caller can see.
@@ -1816,12 +1805,22 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       ...(input.end_period ? { end_period: input.end_period } : {}),
       ...(lastN !== undefined ? { last_n_observations: lastN } : {}),
       series_attributes: seriesAttributes,
-      ...(queryResult.publicationDate !== undefined
-        ? { publication_date: queryResult.publicationDate }
+      publication_date: queryResult.publicationDate,
+      update_date: queryResult.updateDate,
+      ...(includeNotes
+        ? { dataset_methodology_notes: queryResult.datasetMethodologyNotes ?? null }
         : {}),
       ...(seriesMetadata ? { series_metadata: seriesMetadata } : {}),
       ...(unresolvedAttributes ? { unresolved_attributes: unresolvedAttributes } : {}),
-      ...(missing ? { missing_series: missing.listed, missing_series_count: missing.count } : {}),
+      ...(missing
+        ? {
+            missing_series: missing.listed,
+            missing_series_count: missing.count,
+            ...(missing.nextOffset !== undefined
+              ? { missing_series_next_offset: missing.nextOffset }
+              : {}),
+          }
+        : {}),
       observation_count: selectedObservations.length,
       source,
     };
@@ -1846,7 +1845,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     }
     if (
       !canvas ||
-      (!explicit && serializedResultChars(inlineResult, notice) <= AUTO_STAGE_THRESHOLD_CHARS)
+      (!explicit &&
+        serializedResultChars(inlineResult, measuredNotice) <= AUTO_STAGE_THRESHOLD_CHARS)
     ) {
       return inlineResult;
     }
@@ -1900,16 +1900,14 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     const previewKeys = seriesKeys.slice(0, STAGED_PREVIEW_SERIES);
     const preview = stagedPreview(selectedObservations, new Set(previewKeys));
     const codesTableName = `${tableName}_codes`;
-    const weoColumns = weo
-      ? ['publication_date', ...Object.keys(weoMetadata(undefined, includeNotes))]
-      : [];
+    const weoColumns = weo ? Object.keys(weoMetadata(undefined, includeNotes)) : [];
     const sqlAttributes = [
       'series_key',
       'unit',
       'scale',
       'decimals',
       'series_reference_period',
-      ...weoColumns,
+      ...(weo ? ['publication_date', ...weoColumns] : []),
     ].join(', ');
     const stageGuidance = `The complete result is staged on DataCanvas. Call imf_dataframe_describe with canvas_id first to inspect tables and columns, then call imf_dataframe_query with canvas_id and SQL against table_name. Join ${codesTableName} on dimension and code using split_part(series_key, '.', position), where position is the one-based dimension position in key_format.`;
 
@@ -1919,6 +1917,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * pegged at 1 for its first 100 months typed `value` BIGINT and truncated every
      * later fraction, and a lead of null values kept for their status typed it
      * VARCHAR. One entry per field of the row mapping below, in the same order.
+     * The dataset's note has none: it would repeat thousands of characters on every row.
      */
     const schema: ColumnSchema[] = [
       { name: 'dataflow_id', type: 'VARCHAR' },
@@ -1931,6 +1930,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       { name: 'decimals', type: 'INTEGER' },
       { name: 'series_reference_period', type: 'VARCHAR' },
       { name: 'reference_period', type: 'VARCHAR' },
+      { name: 'publication_date', type: 'VARCHAR' },
+      { name: 'update_date', type: 'VARCHAR' },
       ...weoColumns.map((name) => ({ name, type: 'VARCHAR' as const })),
     ];
     const rows = selectedObservations.map((obs) => {
@@ -1946,12 +1947,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         decimals: attrs.decimals,
         series_reference_period: attrs.reference_period ?? null,
         reference_period: obs.reference_period ?? null,
-        ...(weo
-          ? {
-              publication_date: queryResult.publicationDate ?? null,
-              ...weoMetadata(attrs, includeNotes),
-            }
-          : {}),
+        publication_date: queryResult.publicationDate,
+        update_date: queryResult.updateDate,
+        ...(weo ? weoMetadata(attrs, includeNotes) : {}),
       };
     });
     const labelSchema: ColumnSchema[] = [

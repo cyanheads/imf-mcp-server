@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/imf-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/imf-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/imf-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/imf-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/imf-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/imf-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -59,27 +59,27 @@ IMF macroeconomic data across 190 countries: World Economic Outlook projections,
 ### `imf_list_databases` <sub>tool</sub>
 
 - `filter` keeps dataflows whose ID, name, or description contains every word (split on spaces and commas, case-insensitive); vintage snapshots such as `WEO_2025_OCT_VINTAGE` are excluded unless `include_vintages=true`
-- Paged with `limit` (default 50) and `offset`; a page holds at most 200, and a larger `limit` (up to 1,000) echoes `requested_limit`/`applied_limit`. `total_count` and `returned_count` report the match and page sizes. Entries are ordered by ID, agency and version across cache refreshes.
+- Paged with `limit` (default 50) and `offset`; a page holds at most 1,000, and a larger `limit` returns 1,000 and echoes `requested_limit`/`applied_limit`. `total_count` and `returned_count` report the match and page sizes. Entries are ordered by ID, agency and version across cache refreshes.
 - Descriptions are cut to 200 characters; `imf_get_database` returns the full text
 
 ---
 
 ### `imf_get_database` <sub>tool</sub>
 
-- Resolves terms to SDMX dimension codes (countries are ISO 3-letter: `USA`, not `US`) and returns `key_format`, the dot-separated dimension order `imf_query_dataset` requires
-- Codelist previews hold 50 entries; set `dimension_id` to page one dimension with `limit`/`offset` (at most 200 per page, `next_offset` names the rest), and `codelist_filter` to keep codes whose ID or name contains every word
+- Resolves terms to SDMX dimension codes (economies are ISO 3-letter in a `COUNTRY` dimension, `USA` not `US`, and 2-letter in a `REF_AREA` one, as in `NA_MAIN` and `SDG`) and returns `key_format`, the dot-separated dimension order `imf_query_dataset` requires
+- Codelist previews hold 50 entries; set `dimension_id` to page one dimension with `limit`/`offset` (at most 5,250 per page, `next_offset` names the rest), and `codelist_filter` to keep codes whose ID or name contains every word
 - `available_only=true` pages only the codes the dataflow publishes, with series count and the first and last day with data (`time_period_end` is inclusive); `agency_id`/`version` are auto-detected when omitted
-- With `dimension_id`, use `hierarchies` to discover membership and presentation trees. Pass a returned hierarchy reference as `hierarchy_id` and page its nodes with `limit` and `offset`.
+- With `dimension_id`, use `hierarchies` to discover membership and presentation trees. Pass a returned hierarchy reference as `hierarchy_id` and page its nodes with `limit` and `offset`, at most 5,250 per page.
 
 ---
 
 ### `imf_query_dataset` <sub>tool</sub>
 
-- Dot-separated key in DSD order, where `+` combines codes at a position and `*` matches all of them; codes and `dataflow_id` are case-insensitive. `start_period`/`end_period` accept `YYYY`, `YYYY-SN`, `YYYY-QN`, `YYYY-MM`, or `YYYY-MM-DD`, and `last_n_observations` (1–1,000,000) keeps each series' last N observations
-- Joined whole keys that form an exact grid can be queried together. Send sparse combinations as separate calls. An invalid two-letter country code suggests its ISO three-letter counterpart when the dimension lists it.
-- Results include observation values, statuses, reference periods where published, series attributes and `code_labels` for the dimensions in each key. WEO results also carry the edition’s `publication_date` and each series’ last actual period, base year and country update date. Set `include_methodology_notes` to request the IMF’s full notes.
+- Dot-separated key in DSD order, where `+` combines codes at a position and `*` matches all of them; codes and `dataflow_id` are case-insensitive. `start_period`/`end_period` accept `YYYY`, `YYYY-SN`, `YYYY-QN`, `YYYY-MM`, or `YYYY-MM-DD`, and `last_n_observations` (any whole number from 1) keeps each series' last N observations
+- Joined whole keys that form an exact grid can be queried together. Send sparse combinations as separate calls. A country code in the wrong ISO form suggests its counterpart when the dimension lists it: `US` → `USA` on `COUNTRY`, `USA` → `US` on `REF_AREA`.
+- Results include observation values, statuses, reference periods where published, series attributes and `code_labels` for the dimensions in each key. Every result carries the dataflow's `publication_date` and `update_date` (null where the IMF publishes none), also as staged columns. WEO results add each series’ last actual period, base year and country update date. Set `include_methodology_notes` to request the IMF’s full notes: `dataset_methodology_notes` for the dataset, where it has one, and WEO's note on each series.
 - Large results stage automatically with DataCanvas. `output_mode: "canvas"` forces staging. The preview covers the first 20 series and up to 100 observations. `table_name` holds all observations and `codes_table_name` identifies their label lookup. Without DataCanvas, or at capacity on an automatic call without `canvas_id`, the full selection returns inline.
-- Key and range errors are `invalid_key_code` (with the nearest valid codes), `wildcard_in_code_list`, `key_too_long`, `no_data`, and `no_data_in_range`; a `+` key that partly returns lists the rest in `missing_series`. Canvas errors are `canvas_not_found` (an expired `canvas_id`: omit it to stage onto a fresh canvas) and `canvas_capacity_exhausted` (`output_mode: "canvas"` at the canvas cap, retryable). Upstream failures are `data_unavailable` and `rate_limited`, both retryable within a 45-second call budget
+- Key and range errors are `invalid_key_code` (with the nearest valid codes), `wildcard_in_code_list`, `key_too_long`, `no_data`, and `no_data_in_range`; a `+` key that partly returns lists the rest in `missing_series` (20 by default; `missing_series_limit` up to 5,000 and `missing_series_offset` page it, and `missing_series_next_offset` names the next page). Canvas errors are `canvas_not_found` (an expired `canvas_id`: omit it to stage onto a fresh canvas) and `canvas_capacity_exhausted` (`output_mode: "canvas"` at the canvas cap, retryable). Upstream failures are `data_unavailable` (a 5xx, an unreachable portal, or a 200 answer without SDMX data) and `rate_limited`, both retryable within a 45-second call budget
 
 ---
 
@@ -250,6 +250,7 @@ cp .env.example .env
 |:---------|:------------|:--------|
 | `CANVAS_PROVIDER_TYPE` | DataCanvas spill and the dataframe tools. `none` disables both. | `duckdb` |
 | `IMF_ENABLE_DATAFRAME_DROP` | Register `imf_dataframe_drop`. | `false` |
+| `IMF_CLAMP_LIMITS` | Reduce a count input above its cap to the cap and say so. `false` rejects it and advertises the cap as the schema maximum. | `true` |
 | `IMF_BASE_URL` | IMF SDMX 3.0 base URL. | `https://api.imf.org/external/sdmx/3.0` |
 | `IMF_REQUEST_TIMEOUT_MS` | Per-request timeout in milliseconds (integer, 1–2147483647). | `30000` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |

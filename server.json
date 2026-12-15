@@ -29,6 +29,13 @@
           "default": "false"
         },
         {
+          "name": "IMF_CLAMP_LIMITS",
+          "description": "Reduce a count input above its cap to the cap. false rejects it instead.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -59,6 +66,13 @@
           "format": "string",
           "isRequired": false,
           "default": "false"
+        },
+        {
+          "name": "IMF_CLAMP_LIMITS",
+          "description": "Reduce a count input above its cap to the cap. false rejects it instead.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",

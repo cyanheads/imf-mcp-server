@@ -39,7 +39,7 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { fetchWithTimeout } = vi.hoisted(() => ({ fetchWithTimeout: vi.fn() }));
@@ -50,6 +50,21 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
 
 import { ImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
 import type { SdmxAttributeDef } from '@/services/imf-sdmx/types.js';
+import {
+  answerCofer,
+  answerJson,
+  answerUnknownAttribute,
+  COFER_ATTRIBUTE_IDS,
+  COFER_CATALOG,
+  COFER_KEY,
+  COFER_NOTE,
+  COFER_RELEASE,
+  COFER_STRUCTURE,
+  coferStructure,
+  stubUpstream,
+  type UpstreamAnswer,
+  usage,
+} from '../../helpers/imf-upstream.js';
 
 // --- Fixtures (real api.imf.org SDMX 3.0 shapes) --------------------------------
 
@@ -3515,6 +3530,57 @@ describe('ImfSdmxService.fetchData observation status (#57)', () => {
       },
     ]);
   });
+
+  it('#86 resolves a coded OBS_STATUS when the dataflow declares no STATUS', async () => {
+    const observations = await serveAndQuery(
+      statusFixture(
+        { id: 'OBS_STATUS', values: [{ id: 'A' }, { id: 'M' }] },
+        {
+          '0:0:0:0': {
+            '0': ['7.0', null, 0, 0],
+            '1': ['7.45', null, 0, null],
+            '2': ['7.5'],
+          },
+          '1:0:0:0': { '0': [null, null, 0, 1] },
+        },
+      ),
+    );
+
+    expect(observations).toEqual([
+      { series_key: 'HTI.XDC_USD.PA_RT.M', time_period: '1991-M08', value: 7, status: 'A' },
+      { series_key: 'DOM.XDC_USD.PA_RT.M', time_period: '1991-M08', value: null, status: 'M' },
+      { series_key: 'HTI.XDC_USD.PA_RT.M', time_period: '1991-M09', value: 7.45, status: null },
+      { series_key: 'HTI.XDC_USD.PA_RT.M', time_period: '1991-M10', value: 7.5, status: null },
+    ]);
+  });
+
+  it('#86 reads an uncoded OBS_STATUS as the literal its cell carries', async () => {
+    const observations = await serveAndQuery(
+      statusFixture(
+        { id: 'OBS_STATUS' },
+        { '0:0:0:0': { '0': ['7.0', null, 0, 'A'], '1': ['7.45', null, 0, null] } },
+      ),
+    );
+
+    expect(observations.map(({ status }) => status)).toEqual(['A', null]);
+  });
+
+  it('#86 reads STATUS first when a dataflow declares both, and never a confidentiality flag', async () => {
+    const withExtra = (status: SdmxAttributeDef, extra: SdmxAttributeDef) => {
+      const payload = statusFixture(extra, { '0:0:0:0': { '0': ['7.0', null, 0, 'X', 'T'] } });
+      payload.data.structures[0]?.attributes.observation.push(status);
+      return payload;
+    };
+
+    expect(await serveAndQuery(withExtra({ id: 'STATUS' }, { id: 'OBS_STATUS' }))).toMatchObject([
+      { status: 'T' },
+    ]);
+    for (const id of ['CONF_STATUS', 'CONFIDENTIALITY_STATUS']) {
+      expect(
+        await serveAndQuery(statusFixture({ id }, { '0:0:0:0': { '0': ['7.0', null, 0, 'F'] } })),
+      ).toMatchObject([{ status: null }]);
+    }
+  });
 });
 
 // --- #74: observations in the order of the dates their periods span ------------
@@ -4029,6 +4095,32 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
     );
 
     expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all&lastNObservations=1`]);
+  });
+
+  // The portal answers N up to 2^31 - 2, HTTP 403 from there and HTTP 400 past 2^32 (2026-12-15).
+  it.each([
+    [1_000_000, '&lastNObservations=1000000'],
+    [1_000_001, '&lastNObservations=1000001'],
+    [2_147_483_646, '&lastNObservations=2147483646'],
+    [2_147_483_647, ''],
+    [4_294_967_297, ''],
+    [Number.MAX_SAFE_INTEGER, ''],
+    [1e21, ''],
+  ])('#92 sends N=%s as "%s", and the whole series comes back either way', async (n, sent) => {
+    const result = await svc.fetchData(
+      'IMF.RES',
+      'WEO',
+      '9.0.0',
+      'USA.NGDP_RPCH.A',
+      undefined,
+      undefined,
+      createMockContext({ tenantId: 'test' }),
+      undefined,
+      n,
+    );
+
+    expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all${sent}`]);
+    expect(result.observations.length).toBeGreaterThan(0);
   });
 
   it('keeps lastNObservations off the attributes-only group probe', async () => {
@@ -4802,5 +4894,774 @@ describe('ImfSdmxService per-call budget (#70)', () => {
     expect(calls.availability).toBe(1);
     expect(error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
     expect((error as McpError).data?.reason).toBeUndefined();
+  });
+});
+
+// --- #87: an HTTP 200 is an answer only when it carries what its reader needs ------
+
+describe('ImfSdmxService unusable HTTP 200 bodies (#87)', () => {
+  type Route = 'catalog' | 'dsd' | 'data' | 'probe' | 'availability';
+  const WEO_FLOW = { agencyId: 'IMF.RES', id: 'WEO', version: '9.0.0' };
+  const ONE_SERIES = {
+    data: {
+      dataSets: [
+        {
+          structure: 0,
+          series: { '0:0:0': { attributes: [], observations: { '0': ['39960668439000'] } } },
+        },
+      ],
+      structures: [
+        {
+          dimensions: {
+            series: [
+              { id: 'COUNTRY', values: [{ id: 'USA' }] },
+              { id: 'INDICATOR', values: [{ id: 'NGDPD' }] },
+              { id: 'FREQUENCY', values: [{ id: 'A' }] },
+            ],
+            observation: [{ id: 'TIME_PERIOD', values: [{ value: '2031' }] }],
+          },
+        },
+      ],
+    },
+  };
+
+  /** Valid JSON that is no SDMX answer to anything, with the body text no client may see. */
+  const UPSTREAM_TEXT = 'mirror-node-7';
+  const NOT_SDMX: Array<[string, unknown]> = [
+    ['an errors envelope', { errors: [{ code: 500, message: `busy on ${UPSTREAM_TEXT}` }] }],
+    ['null', null],
+    ['a string', UPSTREAM_TEXT],
+    ['a number', 42],
+    ['an array', [ONE_SERIES]],
+    ['an empty object', {}],
+    ['null data', { data: null }],
+    ['empty data', { data: {} }],
+  ];
+
+  let svc: ImfSdmxService;
+  let calls: Record<Route, number>;
+  /** Bodies served in turn per route; the last one repeats. */
+  let bodies: Record<Route, unknown[]>;
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import('@cyanheads/mcp-ts-core/utils')>(
+      '@cyanheads/mcp-ts-core/utils',
+    );
+    fetchWithTimeout.mockReset();
+    fetchWithTimeout.mockImplementation(actual.fetchWithTimeout);
+    calls = { catalog: 0, dsd: 0, data: 0, probe: 0, availability: 0 };
+    bodies = {
+      catalog: [WEO34_DATAFLOW_LIST],
+      dsd: [WEO34_DSD],
+      data: [ONE_SERIES],
+      probe: [weo34Probe()],
+      availability: [''],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        const route: Route = url.pathname.includes('/availableconstraint/')
+          ? 'availability'
+          : url.pathname.endsWith('/structure/dataflow')
+            ? 'catalog'
+            : url.pathname.includes('/structure/')
+              ? 'dsd'
+              : url.searchParams.get('measures') === 'none'
+                ? 'probe'
+                : 'data';
+        const queue = bodies[route];
+        const body = queue[Math.min(calls[route]++, queue.length - 1)];
+        return Promise.resolve(
+          route === 'availability' ? new Response(String(body)) : Response.json(body),
+        );
+      }),
+    );
+    vi.useFakeTimers();
+    svc = new ImfSdmxService({} as AppConfig, {} as StorageService, PRIVATE_BASE_URL, 30_000);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** A context whose `error` log arguments are kept, since their text reaches the client. */
+  const loggedContext = () => {
+    const ctx = createMockContext({ tenantId: 'test' });
+    const logError = vi.spyOn(ctx.log, 'error');
+    const logged = () =>
+      JSON.stringify([
+        (ctx.log as MockContextLogger).calls,
+        logError.mock.calls.map(([message, error, data]) => [message, String(error), data]),
+      ]);
+    return { ctx, logged };
+  };
+
+  const settle = async <T>(run: () => Promise<T>) => {
+    const outcome = run().then(
+      (value) => ({ value, error: undefined }),
+      (error: unknown) => ({ value: undefined, error }),
+    );
+    await vi.runAllTimersAsync();
+    return outcome;
+  };
+
+  const fetchData = (ctx: ReturnType<typeof createMockContext>, key = 'USA.NGDPD.A') =>
+    svc.fetchData('IMF.RES', 'WEO', '9.0.0', key, undefined, undefined, ctx);
+
+  describe('the catalog', () => {
+    it.each([
+      ...NOT_SDMX,
+      ['an empty dataflow list', { data: { dataflows: [] } }],
+      ['a dataflow list that is no array', { data: { dataflows: { id: 'WEO' } } }],
+    ])(
+      'fails %s as dataflow_list_unavailable after 4 requests, caching nothing',
+      async (_, body) => {
+        bodies.catalog = [body, body, body, body, WEO34_DATAFLOW_LIST];
+        const { ctx, logged } = loggedContext();
+
+        const { error } = await settle(() => svc.fetchDataflows(ctx));
+
+        expect(calls.catalog).toBe(4);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message:
+            'IMF dataflow catalog is unavailable — the upstream SDMX structure endpoint did not return a usable response.',
+          data: {
+            reason: 'dataflow_list_unavailable',
+            retryable: true,
+            recovery: {
+              hint: 'Retry in a few moments. The IMF SDMX 3.0 portal is intermittently unavailable; if it keeps failing the upstream service is down.',
+            },
+          },
+        });
+        expect(serializeError(error)).not.toContain(UPSTREAM_TEXT);
+        expect(logged()).not.toContain(UPSTREAM_TEXT);
+
+        // Nothing was cached, so the next call on the same tenant state asks again and finds WEO.
+        const { value } = await settle(() => svc.fetchDataflows(ctx));
+        expect(calls.catalog).toBe(5);
+        expect(value?.map(({ id }) => id)).toEqual(['WEO']);
+      },
+    );
+
+    it('succeeds on a good body after a bad one, and caches that', async () => {
+      bodies.catalog = [{ errors: [{ code: 500 }] }, WEO34_DATAFLOW_LIST];
+      const ctx = createMockContext({ tenantId: 'test' });
+
+      const { value } = await settle(() => svc.fetchDataflows(ctx));
+      expect(value?.map(({ id }) => id)).toEqual(['WEO']);
+      expect(calls.catalog).toBe(2);
+
+      await settle(() => svc.fetchDataflows(ctx));
+      expect(calls.catalog).toBe(2);
+    });
+  });
+
+  describe('the data request', () => {
+    const [dataset] = ONE_SERIES.data.dataSets;
+    const [structure] = ONE_SERIES.data.structures;
+    const { series, observation } = structure!.dimensions;
+    const withStructures = (structures: unknown) => ({ data: { dataSets: [dataset], structures } });
+
+    it.each([
+      ...NOT_SDMX,
+      ['an empty dataset list', { data: { dataSets: [], structures: [structure] } }],
+      ['a null dataset', { data: { dataSets: [null], structures: [structure] } }],
+      ['a dataset list that is no array', { data: { dataSets: dataset, structures: [structure] } }],
+      ['a dataset with no structures', { data: { dataSets: [dataset] } }],
+      ['a dataset beside an empty structure list', withStructures([])],
+      [
+        'a dataset pointing past the structures it shipped with',
+        { data: { dataSets: [{ ...dataset, structure: 1 }], structures: [structure] } },
+      ],
+      ['a structure without dimensions', withStructures([{ attributes: {} }])],
+      ['a structure without series dimensions', withStructures([{ dimensions: { observation } }])],
+      [
+        'an empty series-dimension list',
+        withStructures([{ dimensions: { series: [], observation } }]),
+      ],
+      ['a structure without a time dimension', withStructures([{ dimensions: { series } }])],
+      [
+        'an empty time-dimension list',
+        withStructures([{ dimensions: { series, observation: [] } }]),
+      ],
+    ])('fails %s as data_unavailable after 4 requests', async (_, body) => {
+      bodies.data = [body];
+      const { ctx, logged } = loggedContext();
+
+      const { value, error } = await settle(() => fetchData(ctx));
+
+      expect(value).toBeUndefined();
+      expect(calls.data).toBe(4);
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'IMF API response carried no SDMX data (data query) (failed after 4 attempts)',
+      });
+      expect((error as McpError).data).toEqual({
+        reason: 'data_unavailable',
+        retryable: true,
+        retryAttempts: 4,
+      });
+      expect(serializeError(error)).not.toContain(UPSTREAM_TEXT);
+      expect(logged()).not.toContain(UPSTREAM_TEXT);
+    });
+
+    it('succeeds on a good body after a bad one', async () => {
+      bodies.data = [{ errors: [{ code: 500 }] }, ONE_SERIES];
+
+      const { value } = await settle(() => fetchData(createMockContext({ tenantId: 'test' })));
+
+      expect(calls.data).toBe(2);
+      expect(value?.observations).toEqual([
+        { series_key: 'USA.NGDPD.A', time_period: '2031', value: 39960668439000, status: null },
+      ]);
+    });
+
+    it('reads the structure the dataset points to, not the first one', async () => {
+      bodies.data = [
+        {
+          data: {
+            dataSets: [{ ...dataset, structure: 1 }],
+            structures: [{ attributes: {} }, structure],
+          },
+        },
+      ];
+
+      const { value } = await settle(() => fetchData(createMockContext({ tenantId: 'test' })));
+
+      expect(calls.data).toBe(1);
+      expect(value?.observations[0]?.series_key).toBe('USA.NGDPD.A');
+    });
+
+    // The portal's answer for WEO ASM.NGDP_RPCH.A and for every key of CPI_2026_MAY_VINTAGE.
+    it('keeps a dataset with no series key an empty answer, asked for once', async () => {
+      bodies.data = [{ data: { dataSets: [{ structure: 0 }], structures: [structure] } }];
+
+      const { value } = await settle(() => fetchData(createMockContext({ tenantId: 'test' })));
+
+      expect(calls.data).toBe(1);
+      expect(value?.observations).toEqual([]);
+    });
+  });
+
+  it.each([
+    ...NOT_SDMX,
+    ['a dataset with no structures', { data: { dataSets: [{ dimensionGroupAttributes: {} }] } }],
+  ])('leaves the group probe answering %s unresolved, sent once', async (_, body) => {
+    bodies.data = [weo34Suppressed()];
+    bodies.probe = [body];
+    const { ctx, logged } = loggedContext();
+
+    const { value } = await settle(() => fetchData(ctx, 'USA.NGDP_RPCH+NGDPD.A'));
+
+    expect(calls).toMatchObject({ data: 1, probe: 1 });
+    expect(value?.observations).toHaveLength(2);
+    expect(value?.unresolvedAttributes).toEqual({
+      concepts: ['unit'],
+      widenedKey: 'USA.NGDP_RPCH+NGDPD.*',
+      widenedDimension: 'FREQUENCY',
+    });
+    expect(logged()).not.toContain(UPSTREAM_TEXT);
+  });
+
+  describe('the availability behind no_data', () => {
+    it.each([
+      '<error>busy</error>',
+      '',
+      '{"errors":[{"code":500}]}',
+      '<com:Annotation id="series_count"><com:AnnotationTitle>many</com:AnnotationTitle></com:Annotation>',
+      '<com:KeyValue id="COUNTRY"><com:Value>USA</com:Value></com:KeyValue>',
+      '<com:Annotation id="series_count"/><com:Annotation id="obs_count"><com:AnnotationTitle>7</com:AnnotationTitle></com:Annotation>',
+      '<com:Annotation id="series_count"></com:Annotation><com:Annotation id="obs_count"><com:AnnotationTitle>7</com:AnnotationTitle></com:Annotation>',
+    ])('reads %s, which has no series count, as unknown coverage', async (body) => {
+      bodies.availability = [body];
+
+      const { value, error } = await settle(() =>
+        svc.fetchAvailabilityConstraint(WEO_FLOW, 'USA', createMockContext({ tenantId: 'test' })),
+      );
+
+      expect(error).toBeUndefined();
+      expect(value).toBeNull();
+    });
+
+    it('keeps a series count of 0 as coverage the portal established', async () => {
+      bodies.availability = [availabilityXml(0, {})];
+
+      const { value } = await settle(() =>
+        svc.fetchAvailabilityConstraint(WEO_FLOW, 'ASM', createMockContext({ tenantId: 'test' })),
+      );
+
+      expect(value).toMatchObject({ series_count: 0, available_codes: {} });
+    });
+  });
+
+  describe('the structure', () => {
+    const fetchStructure = (ctx = createMockContext({ tenantId: 'test' })) =>
+      svc.fetchDataflowStructure('WEO', undefined, undefined, ctx);
+
+    it.each(NOT_SDMX)('still fails %s as structure_unavailable', async (_, body) => {
+      bodies.dsd = [body];
+
+      const { error } = await settle(() => fetchStructure());
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'structure_unavailable', retryable: true },
+      });
+    });
+
+    it.each([
+      ['no component list', undefined],
+      ['an empty dimension list', { dimensionList: { dimensions: [] } }],
+    ])('fails one with %s the same way and does not cache it', async (_, components) => {
+      bodies.dsd = [
+        { data: { dataStructures: [{ id: 'DSD_WEO', dataStructureComponents: components }] } },
+        WEO34_DSD,
+      ];
+      const ctx = createMockContext({ tenantId: 'test' });
+
+      const { error } = await settle(() => fetchStructure(ctx));
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'structure_unavailable', retryable: true },
+      });
+
+      const { value } = await settle(() => fetchStructure(ctx));
+      expect(calls.dsd).toBe(2);
+      expect(value?.keyFormat).toBe('COUNTRY.INDICATOR.FREQUENCY');
+    });
+  });
+});
+
+// --- #90: the release dates and note ride the data request ------------------------
+
+describe('ImfSdmxService.fetchData release metadata (#90)', () => {
+  const DATA_URL = `${PRIVATE_BASE_URL}/data/dataflow/IMF.STA/COFER/7.0.1/${COFER_KEY}`;
+  /** `attributes=` naming every structure attribute and both dates, as sent. */
+  const DATES_LIST = `attributes=${[...COFER_ATTRIBUTE_IDS, 'PUBLICATION_DATE', 'UPDATE_DATE'].join('%2C')}`;
+  let svc: ImfSdmxService;
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import('@cyanheads/mcp-ts-core/utils')>(
+      '@cyanheads/mcp-ts-core/utils',
+    );
+    fetchWithTimeout.mockReset();
+    fetchWithTimeout.mockImplementation(actual.fetchWithTimeout);
+    vi.useFakeTimers();
+    svc = new ImfSdmxService({} as AppConfig, {} as StorageService, PRIVATE_BASE_URL, 30_000);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const settle = async <T>(run: () => Promise<T>) => {
+    const outcome = run().then(
+      (value) => ({ value, error: undefined }),
+      (error: unknown) => ({ value: undefined, error }),
+    );
+    await vi.runAllTimersAsync();
+    return outcome;
+  };
+
+  /**
+   * One data request under the structure the portal serves, read the way the query
+   * tool does: structure first, then the data with it.
+   */
+  const query = async (
+    answers: { structure?: unknown; data?: UpstreamAnswer },
+    options: {
+      notes?: boolean;
+      start?: string;
+      end?: string;
+      lastN?: number;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const received = stubUpstream({
+      catalog: answerJson(COFER_CATALOG),
+      structure: answerJson(answers.structure ?? COFER_STRUCTURE),
+      data: answers.data ?? answerCofer(),
+    });
+    const ctx = createMockContext({
+      tenantId: 'test',
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const { value, error } = await settle(async () => {
+      const structure = await svc.fetchDataflowStructure('COFER', undefined, undefined, ctx);
+      return svc.fetchData(
+        'IMF.STA',
+        'COFER',
+        '7.0.1',
+        COFER_KEY,
+        options.start,
+        options.end,
+        ctx,
+        ctx.signal,
+        options.lastN,
+        options.notes ?? false,
+        structure,
+      );
+    });
+    return { value, error, sent: received.data, log: (ctx.log as MockContextLogger).calls };
+  };
+
+  describe('the structure', () => {
+    const fetchStructure = async (
+      answers: Parameters<typeof stubUpstream>[0],
+      ctx = createMockContext({ tenantId: 'test' }),
+    ) => {
+      const received = stubUpstream({ catalog: answerJson(COFER_CATALOG), ...answers });
+      const { value } = await settle(() =>
+        svc.fetchDataflowStructure('COFER', undefined, undefined, ctx),
+      );
+      return { value, requests: received.structure.length };
+    };
+
+    it('keeps every attribute id, and apart from them the ones attached to the dataset', async () => {
+      const { value } = await fetchStructure({ structure: answerJson(COFER_STRUCTURE) });
+
+      expect(value?.attributeIds).toEqual(COFER_ATTRIBUTE_IDS);
+      expect(value?.datasetAttributeIds).toEqual([
+        'DOI',
+        'PUBLICATION_DATE',
+        'UPDATE_DATE',
+        'METHODOLOGY_NOTES',
+      ]);
+    });
+
+    it('reports none of either for a structure without an attribute list', async () => {
+      const { value } = await fetchStructure({ structure: answerJson(coferStructure({})) });
+
+      expect(value).toMatchObject({ attributeIds: [], datasetAttributeIds: [] });
+    });
+
+    it('re-reads a structure cached before the ids were kept, on both paths to it', async () => {
+      const ctx = createMockContext({ tenantId: 'test' });
+      const stale = { dataflowId: 'COFER', version: '7.0.0', keyFormat: 'STALE', dimensions: [] };
+      await ctx.state.set('imf/dsd/v2/IMF.STA/DSD_COFER/7.0.0', stale);
+      await ctx.state.set('imf/dsd-fb/v2/IMF.STA/COFER/7.0.1', stale);
+
+      const primary = await fetchStructure({ structure: answerJson(COFER_STRUCTURE) }, ctx);
+      expect(primary.requests).toBe(1);
+      expect(primary.value?.attributeIds).toEqual(COFER_ATTRIBUTE_IDS);
+
+      const fallbackCtx = createMockContext({ tenantId: 'test' });
+      await fallbackCtx.state.set('imf/dsd-fb/v2/IMF.STA/COFER/7.0.1', stale);
+      const fallback = await fetchStructure(
+        {
+          structure: (url) =>
+            url.pathname.includes('/datastructure/')
+              ? new Response(null, { status: 204 })
+              : Response.json(COFER_STRUCTURE),
+        },
+        fallbackCtx,
+      );
+      expect(fallback.requests).toBe(2);
+      expect(fallback.value?.attributeIds).toEqual(COFER_ATTRIBUTE_IDS);
+    });
+  });
+
+  it('reads both dates as published from the one data request, which names every attribute', async () => {
+    const { value, sent } = await query({});
+
+    expect(sent).toEqual([`${DATA_URL}?${DATES_LIST}`]);
+    expect(value).toMatchObject({
+      publicationDate: '2026-09-30T13:00:00Z',
+      updateDate: '2026-09-30T13:00:00.123456789Z',
+    });
+    expect(value).not.toHaveProperty('datasetMethodologyNotes');
+    expect(value).not.toHaveProperty('releaseMetadataRefused');
+  });
+
+  it('names the note only when it is asked for, and returns its whole text', async () => {
+    const { value, sent } = await query({}, { notes: true });
+
+    expect(sent).toEqual([`${DATA_URL}?${DATES_LIST}%2CMETHODOLOGY_NOTES`]);
+    expect(value?.datasetMethodologyNotes).toBe(COFER_NOTE);
+  });
+
+  it('keeps the period bounds and lastNObservations after the list', async () => {
+    const { sent } = await query({}, { start: '2025-Q2', end: '2025-Q2', lastN: 1 });
+
+    expect(sent).toEqual([
+      `${DATA_URL}?${DATES_LIST}&startPeriod=2025-Q2&endPeriod=2025-Q2&lastNObservations=1`,
+    ]);
+  });
+
+  it('keeps the release attributes out of the series attributes', async () => {
+    const { value } = await query({}, { notes: true });
+
+    expect(value?.seriesAttributesByKey).toEqual({
+      [COFER_KEY]: { unit: 'PT', scale: '0', decimals: null },
+    });
+  });
+
+  it.each([
+    // COFER_2025_OCT_VINTAGE publishes its dates and a null note.
+    [
+      'a null note cell',
+      { ...COFER_RELEASE, METHODOLOGY_NOTES: null },
+      { publicationDate: '2026-09-30T13:00:00Z', datasetMethodologyNotes: null },
+    ],
+    [
+      'null date cells',
+      { PUBLICATION_DATE: null, UPDATE_DATE: [null], METHODOLOGY_NOTES: [] },
+      { publicationDate: null, updateDate: null, datasetMethodologyNotes: null },
+    ],
+  ])('reports %s as null', async (_, release, expected) => {
+    const { value } = await query({ data: answerCofer(release) }, { notes: true });
+
+    expect(value).toMatchObject(expected);
+  });
+
+  // FM and five vintages declare all three and answer without the dataset's attribute row.
+  it('reports every value as null when the dataset carries no attribute row', async () => {
+    const { value, sent } = await query(
+      {
+        data: async (url, nth, init) => {
+          const body = (await (await answerCofer()(url, nth, init)).json()) as {
+            data: { dataSets: Array<{ attributes?: unknown }> };
+          };
+          delete body.data.dataSets[0]!.attributes;
+          return Response.json(body);
+        },
+      },
+      { notes: true },
+    );
+
+    expect(sent).toHaveLength(1);
+    expect(value).toMatchObject({
+      publicationDate: null,
+      updateDate: null,
+      datasetMethodologyNotes: null,
+    });
+  });
+
+  describe('which structures get a list', () => {
+    const DATE = usage('PUBLICATION_DATE', { none: {} });
+    const NOTE = usage('METHODOLOGY_NOTES', { none: {} });
+
+    it.each([
+      // NA_MAIN and SDG declare no usages at all.
+      ['no usages', { attributes: ['OBS_STATUS'] }, false],
+      ['no usages', { attributes: ['OBS_STATUS'] }, true],
+      // QNEA-style: a note per country is no dataset note.
+      [
+        'a note per country only',
+        {
+          attributes: ['SCALE'],
+          metadataAttributeUsages: [usage('METHODOLOGY_NOTES', { dimensions: ['COUNTRY'] })],
+        },
+        true,
+      ],
+      [
+        'an update date per observation only',
+        {
+          attributes: ['SCALE'],
+          metadataAttributeUsages: [usage('UPDATE_DATE', { observation: {} })],
+        },
+        true,
+      ],
+      [
+        'other dataset attributes only',
+        { attributes: ['SCALE'], metadataAttributeUsages: [usage('DOI', { none: {} })] },
+        true,
+      ],
+      [
+        'a dataset note nobody asked for',
+        { attributes: ['SCALE'], metadataAttributeUsages: [NOTE] },
+        false,
+      ],
+    ])('sends the bare request for a structure with %s', async (_, attributeList, notes) => {
+      const { value, sent } = await query({ structure: coferStructure(attributeList) }, { notes });
+
+      expect(sent).toEqual([DATA_URL]);
+      expect(value).toMatchObject({ publicationDate: null, updateDate: null });
+      expect(value?.datasetMethodologyNotes).toBe(notes ? null : undefined);
+      expect(value).not.toHaveProperty('releaseMetadataRefused');
+    });
+
+    it.each([
+      [
+        'the note alone, on request',
+        { attributes: ['SCALE'], metadataAttributeUsages: [NOTE] },
+        'SCALE%2CMETHODOLOGY_NOTES',
+      ],
+      // AI_HUB_AI_ADOPTION: its update date belongs to each observation.
+      [
+        'the publication date without the update date',
+        {
+          attributes: ['UNIT_MEASURE_DETAIL'],
+          metadataAttributeUsages: [DATE, usage('UPDATE_DATE', { observation: {} })],
+        },
+        'UNIT_MEASURE_DETAIL%2CPUBLICATION_DATE',
+      ],
+      // DSD_MOID declares no attribute beside its usages.
+      ['a date and no attributes', { metadataAttributeUsages: [DATE] }, 'PUBLICATION_DATE'],
+    ])('names %s', async (_, attributeList, list) => {
+      const { value, sent } = await query(
+        { structure: coferStructure(attributeList) },
+        { notes: true },
+      );
+
+      expect(sent).toEqual([`${DATA_URL}?attributes=${list}`]);
+      expect(value?.updateDate).toBeNull();
+    });
+
+    it('sends the bare request when the caller holds no structure', async () => {
+      const received = stubUpstream({ data: answerCofer() });
+      const ctx = createMockContext({ tenantId: 'test' });
+
+      const { value } = await settle(() =>
+        svc.fetchData('IMF.STA', 'COFER', '7.0.1', COFER_KEY, undefined, undefined, ctx),
+      );
+
+      expect(received.data).toEqual([DATA_URL]);
+      expect(value).toMatchObject({ publicationDate: null, updateDate: null });
+    });
+
+    it('keeps attributes=all for WEO, whatever its structure attaches', async () => {
+      const received = stubUpstream({ data: answerUnknownAttribute });
+      const ctx = createMockContext({ tenantId: 'test' });
+
+      const { error } = await settle(() =>
+        svc.fetchData(
+          'IMF.RES',
+          'WEO',
+          '9.0.0',
+          'USA.NGDPD.A',
+          undefined,
+          undefined,
+          ctx,
+          undefined,
+          undefined,
+          true,
+          { attributeIds: ['SCALE'], datasetAttributeIds: ['PUBLICATION_DATE'] },
+        ),
+      );
+
+      // Nothing was named, so a refusal is the query's own and is not asked again.
+      expect(received.data).toEqual([
+        `${PRIVATE_BASE_URL}/data/dataflow/IMF.RES/WEO/9.0.0/USA.NGDPD.A?attributes=all`,
+      ]);
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.InvalidParams, data: { status: 400 } });
+    });
+  });
+
+  describe('a refused list', () => {
+    /** Refuses the named list, and answers the bare request with `bare`. */
+    const refusing =
+      (bare: UpstreamAnswer = answerCofer()): UpstreamAnswer =>
+      (url, nth, init) =>
+        (url.searchParams.has('attributes') ? answerUnknownAttribute : bare)(url, nth, init);
+
+    it('costs the dates and the note, never the observations', async () => {
+      const { value, sent, log } = await query(
+        { data: refusing() },
+        { notes: true, start: '2025', end: '2025', lastN: 2 },
+      );
+
+      expect(sent).toEqual([
+        `${DATA_URL}?${DATES_LIST}%2CMETHODOLOGY_NOTES&startPeriod=2025&endPeriod=2025&lastNObservations=2`,
+        `${DATA_URL}?startPeriod=2025&endPeriod=2025&lastNObservations=2`,
+      ]);
+      expect(value).toMatchObject({
+        publicationDate: null,
+        updateDate: null,
+        datasetMethodologyNotes: null,
+        releaseMetadataRefused: true,
+      });
+      expect(value?.observations.map(({ value: cell }) => cell)).toEqual([56.8, 56.9453430175781]);
+      // ctx.log reaches the client.
+      expect(JSON.stringify(log)).not.toContain('cannot be found in dsd');
+      expect(JSON.stringify(log)).not.toContain('sdmx-mirror.internal.example');
+    });
+
+    it('retries the bare request as the query always was', async () => {
+      const { value, sent } = await query({
+        data: refusing((url, nth, init) =>
+          nth === 2 ? new Response('busy', { status: 503 }) : answerCofer()(url, nth, init),
+        ),
+      });
+
+      expect(sent.slice(1)).toEqual([DATA_URL, DATA_URL]);
+      expect(value?.observations).toHaveLength(2);
+    });
+
+    it('reports the bare request’s own refusal, sent once', async () => {
+      const { error, sent } = await query({ data: answerUnknownAttribute });
+
+      expect(sent).toEqual([`${DATA_URL}?${DATES_LIST}`, DATA_URL]);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message: 'IMF data request failed with HTTP 400.',
+        data: { status: 400 },
+      });
+      expect(serializeError(error)).not.toContain('cannot be found in dsd');
+    });
+
+    it('stays RequestCancelled when the caller cancels before the bare request answers', async () => {
+      const caller = new AbortController();
+      const { error, sent } = await query(
+        {
+          data: refusing(
+            (_url, _nth, init) =>
+              new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+                caller.abort();
+              }),
+          ),
+        },
+        { signal: caller.signal },
+      );
+
+      expect(sent).toHaveLength(2);
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    });
+
+    it('sends no bare request once the caller has cancelled', async () => {
+      const caller = new AbortController();
+      const { error, sent } = await query(
+        {
+          data: (url, nth, init) => {
+            caller.abort();
+            return answerUnknownAttribute(url, nth, init);
+          },
+        },
+        { signal: caller.signal },
+      );
+
+      expect(sent).toHaveLength(1);
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    });
+  });
+
+  it.each([
+    ['the IIS URL-length page', () => new Response(IIS_INVALID_URL_PAGE, { status: 400 })],
+    ['HTTP 414', () => new Response(null, { status: 414 })],
+    ['HTTP 431', () => new Response(null, { status: 431 })],
+  ])('keeps %s key_too_long, after one request', async (_, data) => {
+    const { error, sent } = await query({ data });
+
+    expect(sent).toEqual([`${DATA_URL}?${DATES_LIST}`]);
+    expect(error).toMatchObject({ data: { reason: 'key_too_long' } });
+  });
+
+  it.each([
+    ['HTTP 429', () => new Response('slow down', { status: 429 }), 'rate_limited', 4],
+    ['HTTP 503', () => new Response('busy', { status: 503 }), 'data_unavailable', 4],
+    ['an unreachable portal', () => Promise.reject(new TypeError('down')), 'data_unavailable', 4],
+    ['a body without data', () => Response.json({ errors: [] }), 'data_unavailable', 4],
+    ['HTTP 404', () => new Response(null, { status: 404 }), undefined, 1],
+  ])('never drops the list over %s', async (_, data, reason, requests) => {
+    const { error, sent } = await query({ data });
+
+    expect(sent).toEqual(Array.from({ length: requests }, () => `${DATA_URL}?${DATES_LIST}`));
+    expect((error as McpError).data?.reason).toBe(reason);
   });
 });

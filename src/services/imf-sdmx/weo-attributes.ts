@@ -26,7 +26,7 @@ export function isWeoDataflow(agencyId: string, dataflowId: string): boolean {
 }
 
 /** IMF emits literal text as a scalar on series and a singleton list at higher levels. */
-export function readWeoText(cell: unknown): string | null {
+export function readLiteralText(cell: unknown): string | null {
   const value: unknown = Array.isArray(cell) && cell.length === 1 ? cell[0] : cell;
   return typeof value === 'string' && value.trim() !== '' ? value : null;
 }

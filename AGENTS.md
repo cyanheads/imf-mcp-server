@@ -2,9 +2,9 @@
 
 **Server:** imf-mcp-server
 **Version:** 0.6.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -20,7 +20,7 @@
 **Workflow:** `imf_list_databases` → `imf_get_database` → `imf_query_dataset`. Large result sets spill to DataCanvas — `imf_dataframe_describe` then `imf_dataframe_query` for SQL access.
 
 **Key constraints:**
-- Country codes are ISO 3-letter (USA, GBR, DEU — not US, GB, DE)
+- Economy codes depend on the dimension: ISO 3-letter on `COUNTRY`, `COUNTERPART_COUNTRY` and `JURISDICTION` (USA, GBR, DEU — not US, GB, DE), 2-letter on `REF_AREA` and `COUNTERPART_AREA` (`NA_MAIN`, `SDG`). The codelist is the authority
 - Key format is dot-separated DSD dimension order (e.g. `USA.NGDP_RPCH.A` for WEO)
 - DataCanvas is on by default (`CANVAS_PROVIDER_TYPE=duckdb`); `none` disables canvas spill and the dataframe tools
 
@@ -142,6 +142,7 @@ const ServerConfigSchema = z.object({
   baseUrl: z.string().default('https://api.imf.org/external/sdmx/3.0').describe('IMF SDMX 3.0 base URL'),
   requestTimeoutMs: z.coerce.number().int().min(1).max(2_147_483_647).default(30_000).describe('Per-request timeout in milliseconds'),
   enableDataframeDrop: z.stringbool().default(false).describe('Whether imf_dataframe_drop is enabled'),
+  clampLimits: z.stringbool().default(true).describe('Reduce a count input above its cap to the cap; false rejects it'),
 });
 
 let _config: z.infer<typeof ServerConfigSchema> | undefined;
@@ -150,6 +151,7 @@ export function getServerConfig() {
     baseUrl: 'IMF_BASE_URL',
     requestTimeoutMs: 'IMF_REQUEST_TIMEOUT_MS',
     enableDataframeDrop: 'IMF_ENABLE_DATAFRAME_DROP',
+    clampLimits: 'IMF_CLAMP_LIMITS',
   });
   return _config;
 }
@@ -157,7 +159,7 @@ export function getServerConfig() {
 
 `parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). It loads `.env` before parsing on Bun and Node. A `ConfigurationError` raised in `setup()` prints as a clean startup banner.
 
-The dataframe tool gates run at module load, before `createApp()` can print that banner, so they never parse a whole config: `isCanvasConfigured()` and `isDataframeDropEnabled()` each read one variable through its schema field and leave the tool off when it is invalid. `setup()` calls `getServerConfig()`, so an invalid value still stops startup with the banner naming it.
+The gates run at module load, before `createApp()` can print that banner, so they never parse a whole config: `isCanvasConfigured()` and `isDataframeDropEnabled()` each read one variable through its schema field and leave the tool off when it is invalid, and `areLimitsClamped()` leaves the count inputs clamped. `setup()` calls `getServerConfig()`, so an invalid value still stops startup with the banner naming it.
 
 For env booleans use `z.stringbool()`. It accepts `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` in any case. Boolean coercion reads the string `"false"` as true.
 
@@ -272,11 +274,14 @@ src/
       canvas-accessor.ts               # DataCanvas instance accessor (setCanvas / getCanvas)
     imf-sdmx/
       imf-sdmx-service.ts              # IMF SDMX 3.0 API client — dataflows, DSD, data fetch
+      release-metadata.ts               # attributes= list and readers for a dataset's release dates and note
       time-period.ts                    # Period labels → date spans, result order, constraint time range
       types.ts                          # Domain types for dataflows and observations
   mcp-server/
     codelist-page.ts                    # bounded codelist projection + every-word filter matcher
+    count-limit.ts                      # count input schema and the clamp-and-disclose helper (IMF_CLAMP_LIMITS)
     markdown-table.ts                   # tableCell escape and clipTableCell for content[] tables
+    missing-series.ts                   # paged missing_series for a + key, and its content[] table
     optional-input.ts                   # blank-as-unset preprocess wrappers
     tools/definitions/
       imf-list-databases.tool.ts       # List dataflows, paged, with optional filter

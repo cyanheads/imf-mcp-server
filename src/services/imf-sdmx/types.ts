@@ -58,7 +58,11 @@ export interface Dimension {
 /** Fully-described dataflow including all dimensions and their codelists. */
 export interface DataflowStructure {
   agencyId: string;
+  /** Ids the structure declares in its attribute list, in order: what a data response carries by default. */
+  attributeIds: string[];
   dataflowId: string;
+  /** Ids of the metadata attributes it attaches to the dataset as a whole, sent only when a request names them. */
+  datasetAttributeIds: string[];
   description?: string;
   dimensions: Dimension[];
   /**
@@ -118,14 +122,27 @@ export interface SeriesAttributes extends Partial<WeoSeriesAttributes> {
   unit: string | null;
 }
 
+/** What identifies the release a data response came from, as its dataset-level attributes state it. */
+export interface ReleaseMetadata {
+  /** The note the IMF attaches to the dataset as a whole, or null. Present only when notes were requested. */
+  datasetMethodologyNotes?: string | null;
+  /** IMF publication date, exactly as published, or null when the response carries none. */
+  publicationDate: string | null;
+  /** IMF update date, exactly as published, or null when the response carries none. */
+  updateDate: string | null;
+}
+
 /** Result of a data query, pre-spill. */
-export interface DataQueryResult {
+export interface DataQueryResult extends ReleaseMetadata {
   dataflowId: string;
   endPeriod?: string;
   key: string;
   observations: Observation[];
-  /** IMF publication date for a WEO edition, or null when its payload omits it. */
-  publicationDate?: string | null;
+  /**
+   * Present when the portal refused the request that named the release metadata
+   * and answered without it. Its nulls are then unknown, not unpublished.
+   */
+  releaseMetadataRefused?: true;
   /**
    * Attributes of the FIRST series decoded. A `+` or `*` key resolves to several
    * series whose unit/scale/decimals differ (WEO's NGDPD is scale 9, NGDP_RPCH
@@ -321,6 +338,15 @@ export interface SdmxStructureResponse {
       names?: Record<string, string>;
       descriptions?: Record<string, string>;
       dataStructureComponents?: {
+        attributeList?: {
+          attributes?: Array<{ id: string }>;
+          /** Attributes of the IMF's shared metadata structure, each attached at its own level. */
+          metadataAttributeUsages?: Array<{
+            /** Exactly one key: `none` for the whole dataset, else `dimensions` or `observation`. */
+            attributeRelationship: { none?: object; dimensions?: string[]; observation?: object };
+            metadataAttributeReference: string;
+          }>;
+        };
         dimensionList?: {
           dimensions?: Array<{
             id?: string;

@@ -10,7 +10,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureMcpError } from '../helpers/errors.js';
 
@@ -57,6 +62,9 @@ const dataflowListUnavailable = () =>
 
 describe('imfListDatabases', () => {
   let mockSvc: { fetchDataflows: ReturnType<typeof vi.fn> };
+
+  const textOf = (response: Awaited<ReturnType<typeof runToolContract>>) =>
+    (response.content as Array<{ text?: string }>).map((block) => block.text ?? '').join('\n');
 
   beforeEach(() => {
     mockSvc = { fetchDataflows: vi.fn().mockResolvedValue(MOCK_DATAFLOWS) };
@@ -383,10 +391,10 @@ describe('imfListDatabases', () => {
     expect(result.total_count).toBe(103);
   });
 
-  it('#29/#65 accepts a limit up to the 1,000 hard ceiling and rejects one past it', () => {
-    expect(imfListDatabases.input.parse({ limit: 500 }).limit).toBe(500);
-    expect(imfListDatabases.input.parse({ limit: 1_000 }).limit).toBe(1_000);
-    expect(() => imfListDatabases.input.parse({ limit: 1_001 })).toThrow();
+  it('#29/#92 accepts any whole limit from 1, above the per-call cap included', () => {
+    for (const limit of [1, 500, 1_000, 1_001, 2_147_483_648]) {
+      expect(imfListDatabases.input.parse({ limit }).limit).toBe(limit);
+    }
     expect(() => imfListDatabases.input.parse({ offset: -1 })).toThrow();
   });
 
@@ -405,13 +413,13 @@ describe('imfListDatabases', () => {
   });
 
   it('#29 stops offering a bigger page once limit is at the ceiling', async () => {
-    const { notice: belowCeiling } = await listWith(catalogOf(500), { limit: 50 });
-    const { notice: atCeiling } = await listWith(catalogOf(500), { limit: 200 });
+    const { notice: belowCeiling } = await listWith(catalogOf(1_200), { limit: 999 });
+    const { notice: atCeiling } = await listWith(catalogOf(1_200), { limit: 1_000 });
 
-    expect(belowCeiling).toContain('raise limit');
-    // At 200 the only moves left are the next offset and a narrower filter;
+    expect(belowCeiling).toContain('raise limit (max 1000)');
+    // At 1,000 the only moves left are the next offset and a narrower filter;
     // naming `limit` there points the caller at the one control that cannot move.
-    expect(atCeiling).toContain('offset=200');
+    expect(atCeiling).toContain('offset=1000');
     expect(atCeiling).not.toContain('raise limit');
   });
 
@@ -722,69 +730,67 @@ describe('imfListDatabases', () => {
   // -------------------------------------------------------------------------
 
   describe('#65 limit above the per-call cap', () => {
-    const textOf = (response: Awaited<ReturnType<typeof runToolContract>>) =>
-      (response.content as Array<{ text?: string }>).map((block) => block.text ?? '').join('\n');
     const listAll = async (count: number, args: Record<string, unknown>) => {
       mockSvc.fetchDataflows.mockResolvedValue(catalogOf(count));
       return await runToolContract(imfListDatabases, args);
     };
 
-    it('serves 200 of 224, echoes requested and applied limit, and names the next offset', async () => {
-      const response = await listAll(224, { limit: 250, include_vintages: true });
+    it('serves 1,000 of 1,200, echoes requested and applied limit, and names the next offset', async () => {
+      const response = await listAll(1_200, { limit: 1_001, include_vintages: true });
       const structured = response.structuredContent as Record<string, unknown> & {
         dataflows: unknown[];
       };
 
       expect(response.isError).toBeFalsy();
-      expect(structured.dataflows).toHaveLength(200);
+      expect(structured.dataflows).toHaveLength(1_000);
       expect(structured).toMatchObject({
-        total_count: 224,
-        returned_count: 200,
+        total_count: 1_200,
+        returned_count: 1_000,
         offset: 0,
-        requested_limit: 250,
-        applied_limit: 200,
+        requested_limit: 1_001,
+        applied_limit: 1_000,
         truncated: true,
-        shown: 200,
-        cap: 200,
+        shown: 1_000,
+        cap: 1_000,
       });
       expect(structured.notice).toBe(
-        'limit 250 is above the per-call maximum of 200, so this page holds 200. Showing 1–200 of 224 matching dataflows. Call again with offset=200 for the next page, or narrow with filter.',
+        'limit 1001 is above the per-call maximum of 1000, so this page holds 1000. Showing 1–1000 of 1200 matching dataflows. Call again with offset=1000 for the next page, or narrow with filter.',
       );
       const text = textOf(response);
-      expect(text).toContain('**requested_limit:** 250');
-      expect(text).toContain('**applied_limit:** 200');
-      expect(text).toContain('offset=200');
+      expect(text).toContain('**requested_limit:** 1001');
+      expect(text).toContain('**applied_limit:** 1000');
+      expect(text).toContain('offset=1000');
       expect(text).not.toContain('raise limit');
     });
 
     it('returns a whole catalog under the cap with the echo and no truncation notice', async () => {
-      const response = await listAll(104, { limit: 250 });
+      const response = await listAll(104, { limit: 1_250 });
       const structured = response.structuredContent as Record<string, unknown>;
 
       expect(structured).toMatchObject({
         total_count: 104,
         returned_count: 104,
-        requested_limit: 250,
-        applied_limit: 200,
+        requested_limit: 1_250,
+        applied_limit: 1_000,
       });
       expect(structured).not.toHaveProperty('notice');
       expect(structured).not.toHaveProperty('truncated');
     });
 
-    it('reads limit "250" as 250', async () => {
-      const sent = await listAll(224, { limit: '250' });
-      const typed = await listAll(224, { limit: 250 });
+    it('reads limit "1250" as 1250', async () => {
+      const sent = await listAll(1_200, { limit: '1250' });
+      const typed = await listAll(1_200, { limit: 1_250 });
 
       expect(sent.isError).toBeFalsy();
       expect(sent.structuredContent).toEqual(typed.structuredContent);
     });
 
     it('echoes from one past the cap, and not at it', async () => {
-      const atCap = (await listAll(500, { limit: 200 })).structuredContent as Record<
+      const atCap = (await listAll(1_200, { limit: 1_000 })).structuredContent as Record<
         string,
         unknown
       >;
-      const pastCap = (await listAll(500, { limit: 201 })).structuredContent as Record<
+      const pastCap = (await listAll(1_200, { limit: 1_001 })).structuredContent as Record<
         string,
         unknown
       >;
@@ -792,45 +798,128 @@ describe('imfListDatabases', () => {
       expect(atCap).not.toHaveProperty('requested_limit');
       expect(atCap).not.toHaveProperty('applied_limit');
       expect(atCap.notice).toBe(
-        'Showing 1–200 of 500 matching dataflows. Call again with offset=200 for the next page, or narrow with filter.',
+        'Showing 1–1000 of 1200 matching dataflows. Call again with offset=1000 for the next page, or narrow with filter.',
       );
       expect(pastCap).toMatchObject({
-        requested_limit: 201,
-        applied_limit: 200,
-        returned_count: 200,
+        requested_limit: 1_001,
+        applied_limit: 1_000,
+        returned_count: 1_000,
       });
     });
 
     it('keeps a capped page past the end of the catalog on the past-the-end notice', async () => {
-      const structured = (await listAll(104, { limit: 500, offset: 300 }))
+      const structured = (await listAll(104, { limit: 5_000, offset: 300 }))
         .structuredContent as Record<string, unknown>;
 
       expect(structured).toMatchObject({
         returned_count: 0,
-        requested_limit: 500,
-        applied_limit: 200,
+        requested_limit: 5_000,
+        applied_limit: 1_000,
       });
       expect(structured.notice).toBe(
         'offset 300 is past the end of 104 matching dataflow(s) — request a smaller offset to see them.',
       );
     });
 
-    it('rejects limit 1,001 naming the 1,000 maximum, before any upstream call', async () => {
-      const response = await listAll(104, { limit: 1_001 });
-
-      expect(response.isError).toBe(true);
-      expect(textOf(response)).toContain('1000');
-      expect(mockSvc.fetchDataflows).not.toHaveBeenCalled();
-    });
-
     it.each([0, -1, 1.5])('still rejects limit %s', (limit) => {
       expect(imfListDatabases.input.safeParse({ limit }).success).toBe(false);
     });
+  });
 
-    it('advertises 1,000 as the limit maximum', () => {
-      expect(z.toJSONSchema(imfListDatabases.input).properties?.limit).toMatchObject({
-        maximum: 1_000,
+  // -------------------------------------------------------------------------
+  // #92: the whole catalog in one call, and IMF_CLAMP_LIMITS=false
+  // -------------------------------------------------------------------------
+
+  describe('#92 the raised page cap', () => {
+    const ids = (response: Awaited<ReturnType<typeof runToolContract>>) =>
+      imfListDatabases.output.parse(response.structuredContent).dataflows.map((df) => df.id);
+
+    it('returns the whole 237-dataflow catalog at limit 1000, on both surfaces', async () => {
+      mockSvc.fetchDataflows.mockResolvedValue(catalogOf(237));
+      const response = await runToolContract(imfListDatabases, { limit: 1_000 });
+
+      expect(ids(response)).toHaveLength(237);
+      for (const field of ['requested_limit', 'applied_limit', 'truncated', 'notice']) {
+        expect(response.structuredContent).not.toHaveProperty(field);
+      }
+      expect(textOf(response)).toContain('237 in this page');
+      expect(textOf(response)).toContain('### FLOW_236');
+    });
+
+    it('returns 201 of 237 at limit 201 and still offers the larger page that holds the rest', async () => {
+      mockSvc.fetchDataflows.mockResolvedValue(catalogOf(237));
+      const response = await runToolContract(imfListDatabases, { limit: 201 });
+
+      expect(ids(response)).toHaveLength(201);
+      expect(response.structuredContent).not.toHaveProperty('requested_limit');
+      expect(response.structuredContent).not.toHaveProperty('applied_limit');
+      expect(response.structuredContent).toMatchObject({
+        notice:
+          'Showing 1–201 of 237 matching dataflows. Call again with offset=201 for the next page, raise limit (max 1000), or narrow with filter.',
       });
+    });
+
+    it('reaches every dataflow once by following the offset a reduced page names', async () => {
+      const catalog = catalogOf(1_200);
+      mockSvc.fetchDataflows.mockResolvedValue(catalog);
+      const first = await runToolContract(imfListDatabases, { limit: 5_000 });
+      const { notice } = first.structuredContent as { notice: string };
+      const offset = Number(/offset=(\d+)/.exec(notice)?.[1]);
+      const second = await runToolContract(imfListDatabases, { limit: 5_000, offset });
+
+      expect(ids(first)).toHaveLength(1_000);
+      expect([...ids(first), ...ids(second)].sort()).toEqual(catalog.map((df) => df.id).sort());
+      expect(second.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('logs one reduction per reduced call', async () => {
+      mockSvc.fetchDataflows.mockResolvedValue(catalogOf(10));
+      const ctx = createMockContext({ tenantId: 'test', errors: imfListDatabases.errors });
+      await imfListDatabases.handler(imfListDatabases.input.parse({ limit: 1_001 }), ctx);
+      await imfListDatabases.handler(imfListDatabases.input.parse({ limit: 1_000 }), ctx);
+
+      expect(
+        (ctx.log as MockContextLogger).calls.filter(
+          (call) => call.msg === 'Count input reduced to its cap',
+        ),
+      ).toEqual([
+        expect.objectContaining({ data: { input: 'limit', requested: 1_001, cap: 1_000 } }),
+      ]);
+    });
+
+    it('advertises no limit maximum and says a larger value is reduced', () => {
+      const limit = z.toJSONSchema(imfListDatabases.input).properties
+        ?.limit as z.core.JSONSchema.Schema;
+
+      expect(limit).toMatchObject({ type: 'integer', minimum: 1, default: 50 });
+      expect(limit).not.toHaveProperty('maximum');
+      expect(limit.description).toContain(
+        'a larger limit returns 1,000 and echoes requested_limit',
+      );
+      expect(imfListDatabases.description).toContain('50 per call by default and at most 1,000');
+    });
+
+    it('with IMF_CLAMP_LIMITS=false advertises and enforces 1,000, and promises no reduction', async () => {
+      vi.resetModules();
+      vi.stubEnv('IMF_CLAMP_LIMITS', 'false');
+      try {
+        const { imfListDatabases: strict } = await import(
+          '@/mcp-server/tools/definitions/imf-list-databases.tool.js'
+        );
+        const limit = z.toJSONSchema(strict.input).properties?.limit as z.core.JSONSchema.Schema;
+
+        expect(limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 1_000, default: 50 });
+        expect(limit.description).toContain('from 1 to 1,000');
+        expect(limit.description).not.toContain('requested_limit');
+        const response = await runToolContract(strict, { limit: 1_001 });
+        expect(response.isError).toBe(true);
+        expect(textOf(response)).toContain('1000');
+        expect(strict.input.parse({ limit: '1000' }).limit).toBe(1_000);
+        expect(strict.input.parse({ limit: ' ' }).limit).toBe(50);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
     });
   });
 });

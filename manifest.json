@@ -21,6 +21,7 @@
         "MCP_AUTH_MODE": "none",
         "CANVAS_PROVIDER_TYPE": "none",
         "IMF_ENABLE_DATAFRAME_DROP": "${user_config.imf_enable_dataframe_drop}",
+        "IMF_CLAMP_LIMITS": "${user_config.imf_clamp_limits}",
         "NODE_ENV": "production"
       }
     }
@@ -37,6 +38,13 @@
       "description": "Allow imf_dataframe_drop to remove staged tables and views.",
       "required": false,
       "default": false
+    },
+    "imf_clamp_limits": {
+      "type": "boolean",
+      "title": "Reduce oversized counts",
+      "description": "Reduce a count input above its cap to the cap. Turn off to reject it instead.",
+      "required": false,
+      "default": true
     }
   }
 }

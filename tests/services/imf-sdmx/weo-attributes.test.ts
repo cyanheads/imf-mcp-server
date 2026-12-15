@@ -18,7 +18,7 @@ const fixture = {
     structures: [
       {
         attributes: {
-          dataSet: [{ id: 'TITLE' }, { id: 'PUBLICATION_DATE' }],
+          dataSet: [{ id: 'TITLE' }, { id: 'PUBLICATION_DATE' }, { id: 'UPDATE_DATE' }],
           series: [
             { id: 'UNIT', values: [{ id: 'PT' }] },
             { id: 'COUNTRY_UPDATE_DATE' },
@@ -46,7 +46,11 @@ const fixture = {
     dataSets: [
       {
         structure: 0,
-        attributes: [[{ en: 'World Economic Outlook' }], ['2026-10-13T02:00:00Z']],
+        attributes: [
+          [{ en: 'World Economic Outlook' }],
+          ['2026-10-13T02:00:00Z'],
+          ['2026-10-14T09:30:00.5Z'],
+        ],
         series: {
           '0:0:0': { attributes: [0, '9/24/2026', 0], observations: { '0': [12] } },
           '1:0:0': { attributes: [0, null, 0], observations: { '0': [31] } },
@@ -103,7 +107,11 @@ it('keeps observation statuses and existing unit and precision for flows outside
     value: 12,
     status: null,
   });
-  expect(result).not.toHaveProperty('publicationDate');
+  // The edition dates are every dataflow's; the per-series metadata stays WEO's.
+  expect(result).toMatchObject({
+    publicationDate: '2026-10-13T02:00:00Z',
+    updateDate: '2026-10-14T09:30:00.5Z',
+  });
 });
 
 it.each(['WEO', 'WEO_2025_OCT_VINTAGE', 'WEO_2026_APR_VINTAGE'])(
@@ -115,6 +123,7 @@ it.each(['WEO', 'WEO_2025_OCT_VINTAGE', 'WEO_2026_APR_VINTAGE'])(
     expect(String(fetch.mock.calls[0]?.[0])).toContain('attributes=all');
     expect(result).toMatchObject({
       publicationDate: '2026-10-13T02:00:00Z',
+      updateDate: '2026-10-14T09:30:00.5Z',
       seriesAttributesByKey: {
         'EGY.PCPIPCH.A': {
           latest_actual_annual_data: 'FY2025/26',
@@ -129,6 +138,7 @@ it.each(['WEO', 'WEO_2025_OCT_VINTAGE', 'WEO_2026_APR_VINTAGE'])(
       },
     });
     expect(result.seriesAttributesByKey['EGY.PCPIPCH.A']).not.toHaveProperty('methodology_notes');
+    expect(result).not.toHaveProperty('datasetMethodologyNotes');
   },
 );
 
@@ -139,6 +149,8 @@ it('reads a complete opt-in note and reports an ambiguous cell as unknown', asyn
     'CPI source.\nSecond line.',
   );
   expect(result.seriesAttributesByKey['ARG.PCPIPCH.A']?.methodology_notes).toBeNull();
+  // WEO attaches its notes to each country and indicator, so its dataset has none.
+  expect(result.datasetMethodologyNotes).toBeNull();
 });
 
 it.each([
@@ -197,6 +209,8 @@ it.each([
       version: '9.0.0',
       name: 'WEO',
       keyFormat: 'COUNTRY.INDICATOR.FREQUENCY',
+      attributeIds: [],
+      datasetAttributeIds: [],
       dimensions: [
         { id: 'COUNTRY', name: 'Country', position: 0, codelist: [{ id: 'EGY', name: 'Egypt' }] },
         {

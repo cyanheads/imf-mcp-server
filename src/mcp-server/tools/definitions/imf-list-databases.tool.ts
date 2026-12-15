@@ -9,7 +9,9 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { areLimitsClamped } from '@/config/server-config.js';
 import { createFilterMatcher } from '@/mcp-server/codelist-page.js';
+import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
 import {
   blankAsUnset,
   blankAsUnsetBoolean,
@@ -19,18 +21,14 @@ import { getImfSdmxService } from '@/services/imf-sdmx/imf-sdmx-service.js';
 
 const VINTAGE_PATTERN = /VINTAGE/i;
 
-/** Default page size — the whole catalog is 104 non-vintage dataflows, 224 with vintages (2026-10-16). */
+/** Default page size. */
 const DEFAULT_LIMIT = 50;
 
-/** Largest page one call returns — it still reaches every non-vintage dataflow. */
-const MAX_LIMIT = 200;
+/** Largest page one call returns, four times the whole catalog (237 dataflows, vintages included, 2026-12-15). */
+const MAX_LIMIT = 1_000;
 
-/**
- * Largest limit accepted. A limit between MAX_LIMIT and this returns a
- * MAX_LIMIT page and says so; past it the value is not a page size for this
- * catalog (more than four times its size), so it is rejected.
- */
-const LIMIT_CEILING = 1_000;
+/** The page cap as descriptions print it. */
+const PAGE_CAP = MAX_LIMIT.toLocaleString('en-US');
 
 /**
  * Longest description this listing carries per dataflow. Descriptions run to a
@@ -52,7 +50,7 @@ export const imfListDatabases = tool('imf_list_databases', {
     'List IMF SDMX dataflows available on the portal. ' +
     'Entry point for every query: imf_get_database and imf_query_dataset both require a dataflow id obtained here. ' +
     'Vintage (historical snapshot) dataflows such as WEO_2025_OCT_VINTAGE are excluded by default; set include_vintages=true to include them. ' +
-    'Results are paged — 50 per call by default and at most 200, adjustable with limit and offset — and total_count ' +
+    `Results are paged — ${DEFAULT_LIMIT} per call by default and at most ${PAGE_CAP}, adjustable with limit and offset — and total_count ` +
     'reports how many dataflows matched. Pages sort by ID, agency, and version. Descriptions are shortened here; imf_get_database returns ' +
     'the full text for a single dataflow.',
   annotations: {
@@ -70,12 +68,10 @@ export const imfListDatabases = tool('imf_list_databases', {
       'Include vintage (historical snapshot) dataflows such as WEO_2025_OCT_VINTAGE. ' +
         'Default false — vintages are excluded to keep the discovery surface clean.',
     ),
-    limit: blankAsUnsetNumber(
-      z.number().int().min(1).max(LIMIT_CEILING).default(DEFAULT_LIMIT),
-    ).describe(
-      `Maximum dataflows to return in this call. Default ${DEFAULT_LIMIT}; one call returns at most ${MAX_LIMIT}, ` +
-        `so a larger limit (up to ${LIMIT_CEILING.toLocaleString('en-US')}) returns ${MAX_LIMIT} and echoes requested_limit and applied_limit. ` +
-        'total_count reports how many matched, so a partial page is always recognizable as one.',
+    limit: blankAsUnsetNumber(countInput(MAX_LIMIT).default(DEFAULT_LIMIT)).describe(
+      areLimitsClamped()
+        ? `Maximum dataflows to return in this call. Default ${DEFAULT_LIMIT}; one call returns at most ${PAGE_CAP}, so a larger limit returns ${PAGE_CAP} and echoes requested_limit and applied_limit. total_count reports how many matched, so a partial page is always recognizable as one.`
+        : `Maximum dataflows to return in this call, from 1 to ${PAGE_CAP}. Default ${DEFAULT_LIMIT}. total_count reports how many matched, so a partial page is always recognizable as one.`,
     ),
     offset: blankAsUnsetNumber(z.number().int().min(0).default(0)).describe(
       'Number of matching dataflows to skip before this page. Combine with limit to page through ' +
@@ -144,13 +140,13 @@ export const imfListDatabases = tool('imf_list_databases', {
       .number()
       .optional()
       .describe(
-        `The limit requested, echoed only when it exceeded the per-call maximum of ${MAX_LIMIT}.`,
+        `The limit requested, echoed only when it exceeded the per-call maximum of ${PAGE_CAP}.`,
       ),
     applied_limit: z
       .number()
       .optional()
       .describe(
-        `The limit this page was cut to — the per-call maximum of ${MAX_LIMIT} — echoed beside requested_limit.`,
+        `The limit applied to this page instead — the per-call maximum of ${PAGE_CAP} — echoed beside requested_limit.`,
       ),
   },
 
@@ -178,9 +174,9 @@ export const imfListDatabases = tool('imf_list_databases', {
     }
 
     const totalCount = dataflows.length;
-    const limit = Math.min(input.limit, MAX_LIMIT);
+    const limit = applyCountCap(input.limit, MAX_LIMIT, 'limit', ctx);
     const page = dataflows.slice(input.offset, input.offset + limit);
-    const capped = input.limit > MAX_LIMIT;
+    const capped = limit !== input.limit;
     if (capped) ctx.enrich({ requested_limit: input.limit, applied_limit: limit });
 
     ctx.log.info('Dataflows listed', {

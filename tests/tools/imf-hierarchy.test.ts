@@ -197,15 +197,68 @@ describe('imf_get_database hierarchies', () => {
     );
   });
 
-  it('caps page size, filters before paging, and distinguishes a miss from an offset past the end', async () => {
-    const args = { ...countryInput, hierarchy_id: selector };
-    const capped = await runToolContract(imfGetDatabase, { ...args, limit: 300 });
-    expect(capped.structuredContent).toMatchObject({
-      requested_limit: 300,
-      applied_limit: 200,
-      truncated: true,
-      hierarchy: { unfiltered_count: 210, returned_count: 200, next_offset: 200 },
+  it('#92 returns a whole 210-node tree in one call, with no reduction fields under the cap', async () => {
+    const whole = await runToolContract(imfGetDatabase, {
+      ...countryInput,
+      hierarchy_id: selector,
+      limit: 300,
     });
+    const { hierarchy, truncated } = imfGetDatabase.output.parse(whole.structuredContent);
+    expect(truncated).toBe(false);
+    expect(hierarchy).toMatchObject({ unfiltered_count: 210, returned_count: 210 });
+    expect(hierarchy).not.toHaveProperty('next_offset');
+    expect(whole.structuredContent).not.toHaveProperty('requested_limit');
+  });
+
+  it('#92 caps a page at 5,250 nodes, and next_offset reaches the rest of a nested tree once', async () => {
+    // 3 + 2 × 2,650 = 5,303 nodes: every G505 carries its own DEU child, so pages cut through depth.
+    const nodes = 5_303;
+    const long = [
+      {
+        ...code('ROOT', labels.id),
+        hierarchicalCodes: [
+          code('DEU'),
+          code('UNKNOWN'),
+          ...Array.from({ length: 2_650 }, () => ({
+            ...code('G505'),
+            hierarchicalCodes: [code('DEU')],
+          })),
+        ],
+      },
+    ];
+    fetchFixture.mockImplementation((request: Parameters<typeof fetch>[0]) =>
+      String(request).includes('/structure/hierarchy/')
+        ? Response.json({
+            data: {
+              hierarchies: [{ ...latest, hierarchicalCodes: long }],
+              codelists: [countryList, labels],
+            },
+          })
+        : route(request),
+    );
+    const args = { ...countryInput, hierarchy_id: selector, limit: 5_251 };
+    const first = await runToolContract(imfGetDatabase, args);
+    expect(first.structuredContent).toMatchObject({
+      requested_limit: 5_251,
+      applied_limit: 5_250,
+      truncated: true,
+      hierarchy: { unfiltered_count: nodes, returned_count: 5_250, next_offset: 5_250 },
+    });
+    expect(
+      first.content.map((block) => (block.type === 'text' ? block.text : '')).join(),
+    ).toContain('and offset=5250.');
+    const second = await runToolContract(imfGetDatabase, { ...args, offset: 5_250 });
+    const rows = [first, second].flatMap(
+      (page) => imfGetDatabase.output.parse(page.structuredContent).hierarchy?.rows ?? [],
+    );
+    expect(rows).toHaveLength(nodes);
+    expect(new Set(rows.map((row) => row.node)).size).toBe(nodes);
+    expect(rows.at(-1)).toMatchObject({ id: 'DEU', node: '0.2651.0', parent: '0.2651', depth: 2 });
+    expect(second.structuredContent).not.toHaveProperty('hierarchy.next_offset');
+  });
+
+  it('filters before paging, and distinguishes a miss from an offset past the end', async () => {
+    const args = { ...countryInput, hierarchy_id: selector };
     const filtered = await runToolContract(imfGetDatabase, {
       ...args,
       codelist_filter: 'germany',

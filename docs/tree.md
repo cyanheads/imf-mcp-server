@@ -1,6 +1,6 @@
 # imf-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:10:09
+Generated on: 2026-12-15 18:32:24
 
 ```text
 imf-mcp-server/
@@ -167,9 +167,11 @@ imf-mcp-server/
 │   │   │       ├── imf-query-dataset.tool.ts
 │   │   │       └── index.ts
 │   │   ├── codelist-page.ts
+│   │   ├── count-limit.ts
 │   │   ├── dataset-key.ts
 │   │   ├── hierarchy-page.ts
 │   │   ├── markdown-table.ts
+│   │   ├── missing-series.ts
 │   │   ├── optional-input.ts
 │   │   └── series-code-labels.ts
 │   ├── services/
@@ -179,6 +181,7 @@ imf-mcp-server/
 │   │       ├── country-codes.ts
 │   │       ├── imf-hierarchy.ts
 │   │       ├── imf-sdmx-service.ts
+│   │       ├── release-metadata.ts
 │   │       ├── time-period.ts
 │   │       ├── types.ts
 │   │       └── weo-attributes.ts
@@ -186,8 +189,11 @@ imf-mcp-server/
 ├── tests/
 │   ├── helpers/
 │   │   ├── errors.ts
+│   │   ├── imf-upstream.ts
 │   │   └── markdown-table.ts
 │   ├── mcp-server/
+│   │   ├── count-limit.test.ts
+│   │   ├── missing-series.test.ts
 │   │   └── optional-input.test.ts
 │   ├── prompts/
 │   ├── resources/
@@ -197,6 +203,7 @@ imf-mcp-server/
 │   ├── services/
 │   │   └── imf-sdmx/
 │   │       ├── imf-sdmx-service.test.ts
+│   │       ├── release-metadata.test.ts
 │   │       ├── time-period.test.ts
 │   │       └── weo-attributes.test.ts
 │   ├── tools/
@@ -235,6 +242,7 @@ imf-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

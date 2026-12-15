@@ -1,5 +1,5 @@
 /**
- * @fileoverview ISO 3166-1 alpha-2 to alpha-3 correspondences used in key validation hints.
+ * @fileoverview ISO 3166-1 alpha-2 and alpha-3 correspondences used in key validation hints.
  * Source: https://salsa.debian.org/iso-codes-team/iso-codes/-/blob/main/data/iso_3166-1.json
  * @module services/imf-sdmx/country-codes
  */
@@ -257,3 +257,10 @@ export const alpha3ByAlpha2: ReadonlyMap<string, string> = new Map([
   ['ZW', 'ZWE'],
   ['UK', 'GBR'],
 ]);
+
+/** The reverse lookup, where `GBR` reads as ISO's own `GB` and never the `UK` alias. */
+export const alpha2ByAlpha3: ReadonlyMap<string, string> = new Map(
+  [...alpha3ByAlpha2]
+    .filter(([alpha2]) => alpha2 !== 'UK')
+    .map(([alpha2, alpha3]) => [alpha3, alpha2]),
+);
