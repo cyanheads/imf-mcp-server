@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-15
 
-imf_query_dataset results carry publication and update dates and read status on every dataflow, and missing series page past 20. Discovery pages hold up to 1,000 dataflows or 5,250 codes. Responses without SDMX data fail instead of reading as empty.
+imf_query_dataset returns publication and update dates, reads OBS_STATUS as well as STATUS, and pages missing series past 20. Discovery pages hold up to 1,000 dataflows or 5,250 codes. Responses without SDMX data fail instead of reading as empty.
 
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-10
 
