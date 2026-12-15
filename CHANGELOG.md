@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-15
+
+imf_query_dataset results carry publication and update dates and read status on every dataflow, and missing series page past 20. Discovery pages hold up to 1,000 dataflows or 5,250 codes. Responses without SDMX data fail instead of reading as empty.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-10
 
 IMF queries return complete selections with dimension code labels. Browse codelist hierarchies and use WEO edition and actuals metadata to interpret projections.
