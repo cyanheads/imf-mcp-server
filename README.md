@@ -343,7 +343,7 @@ See [`CLAUDE.md`/`AGENTS.md`](./CLAUDE.md) for development guidelines and archit
 
 ## Data source
 
-Data comes from the [IMF data portal](https://data.imf.org/) and [IMF Financial Data](https://www.imf.org/external/np/fin/tad/extarr1.aspx). Cite the IMF, the dataset or report, and the source link when reusing results. `imf_get_database`, `imf_query_dataset` and `imf_get_lending_arrangements` return that attribution in `source`. See the [IMF Copyright and Terms of Use](https://www.imf.org/en/about/copyright-and-terms).
+Data comes from the [IMF data portal](https://data.imf.org/) and [IMF Financial Data](https://www.imf.org/external/np/fin/tad/extarr1.aspx). Cite the IMF, the dataset or report, and the source link when reusing results. `imf_get_database`, `imf_query_dataset` and `imf_get_lending_arrangements` return the attribution in `source`, and lending reports give their link in `source_url`. See the [IMF Copyright and Terms of Use](https://www.imf.org/en/about/copyright-and-terms).
 
 ## Contributing
 

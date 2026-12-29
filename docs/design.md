@@ -231,7 +231,7 @@ errors: [
     when: 'output_mode="canvas" was requested while DataCanvas is disabled',
     recovery: 'Enable CANVAS_PROVIDER_TYPE=duckdb or use output_mode="auto".' },
   { reason: 'canvas_not_found', code: NotFound,
-    when: 'canvas_id names a canvas that has expired, was lost on a restart, or belongs to another session, and the result was to be staged on it',
+    when: 'canvas_id names a canvas that has expired, was replaced while idle, was lost on a restart, or belongs to another session, and the result was to be staged on it',
     recovery: 'Omit canvas_id to stage the result on a fresh canvas. The tables staged on the expired canvas went with it, so stage again each one you still need.' },
   { reason: 'canvas_capacity_exhausted', code: RateLimited, retryable: true,
     when: 'output_mode="canvas" without canvas_id while DataCanvas is at its canvas cap; an auto-mode call there returns the result inline (decision 33)',
@@ -799,7 +799,7 @@ Rejected:
 
 Both are now caught at acquisition and re-raised through `ctx.fail` with `{ cause }`. `canvas_not_found` says to omit `canvas_id`, an optional destination here, to stage onto a fresh canvas, and that the expired canvas's tables must be staged again. `output_mode: "canvas"` at the cap fails as a declared, retryable `canvas_capacity_exhausted` naming a held `canvas_id` or `output_mode: "auto"`. In `auto` mode at the cap the full result returns inline and a warning records the failed acquisition. Only `canvas_capacity_exhausted` takes the fallback; any other acquisition failure, and any failure once the caller's signal has aborted, propagates untouched.
 
-`auto` degrades rather than failing because the caller never asked to stage, the data is already fetched, and under `MCP_AUTH_MODE=none` the occupied slots belong to other callers, so the 24-hour TTL is the only other way out. An explicit `canvas` request fails, since the caller asked for staging; a stale id fails in either mode, since it is caller input the caller can fix.
+`auto` degrades rather than failing because the caller never asked to stage, the data is already fetched, and under `MCP_AUTH_MODE=none` the occupied slots can belong to other callers. An HTTP server in that mode first replaces the least recently used canvas idle for 10 minutes, so the refusal means that every canvas was used more recently. An explicit `canvas` request fails, since the caller asked for staging; a stale id fails in either mode, since it is caller input the caller can fix.
 
 Rejected:
 - Naming `imf_dataframe_drop` in the capacity recovery: it drops a table, which frees no canvas slot.
