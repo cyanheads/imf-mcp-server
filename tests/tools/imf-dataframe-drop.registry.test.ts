@@ -8,7 +8,7 @@
 import { config, resetConfig } from '@cyanheads/mcp-ts-core/config';
 import { createInMemoryStorage } from '@cyanheads/mcp-ts-core/testing';
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildServerManifest } from '../../node_modules/@cyanheads/mcp-ts-core/dist/core/serverManifest.js';
 import { ToolRegistry } from '../../node_modules/@cyanheads/mcp-ts-core/dist/mcp-server/tools/tool-registration.js';
 import { logger } from '../../node_modules/@cyanheads/mcp-ts-core/dist/utils/internal/logger.js';
@@ -91,29 +91,37 @@ describe('imf_dataframe_drop registry gate', () => {
     expect(trueConfig.getServerConfig().enableDataframeDrop).toBe(true);
   });
 
-  it('omits the disabled tool from registration but retains landing inventory metadata', async () => {
-    const { allToolDefinitions } = await loadDefinitions('false');
+  describe('with a canvas and cleanup disabled', () => {
+    let allToolDefinitions: ToolDefinitionModule['allToolDefinitions'];
 
-    await expect(registeredToolNames(allToolDefinitions)).resolves.not.toContain(
-      'imf_dataframe_drop',
-    );
-
-    const landingInventory = buildServerManifest({
-      config,
-      tools: allToolDefinitions,
-      resources: [],
-      prompts: [],
-      title: 'imf-mcp-server',
+    beforeEach(async () => {
+      ({ allToolDefinitions } = await loadDefinitions('false'));
     });
-    const drop = landingInventory.definitions.tools.find(
-      (tool) => tool.name === 'imf_dataframe_drop',
-    );
 
-    expect(drop?.disabled).toEqual({
-      reason: 'Dataframe table cleanup is disabled in this deployment.',
-      hint: 'IMF_ENABLE_DATAFRAME_DROP=true',
+    it('omits the disabled tool from registration', async () => {
+      await expect(registeredToolNames(allToolDefinitions)).resolves.not.toContain(
+        'imf_dataframe_drop',
+      );
     });
-    expect(landingInventory.definitionCounts.tools).toBe(6);
+
+    it('retains disabled metadata in the landing inventory', () => {
+      const landingInventory = buildServerManifest({
+        config,
+        tools: allToolDefinitions,
+        resources: [],
+        prompts: [],
+        title: 'imf-mcp-server',
+      });
+      const drop = landingInventory.definitions.tools.find(
+        (tool) => tool.name === 'imf_dataframe_drop',
+      );
+
+      expect(drop?.disabled).toEqual({
+        reason: 'Dataframe table cleanup is disabled in this deployment.',
+        hint: 'IMF_ENABLE_DATAFRAME_DROP=true',
+      });
+      expect(landingInventory.definitionCounts.tools).toBe(7);
+    });
   });
 
   it('serves a definition-free discovery document and the disabled hint on the landing page', async () => {
@@ -144,6 +152,7 @@ describe('imf_dataframe_drop registry gate', () => {
     expect(discovery).not.toHaveProperty('definitions');
     expect(landingResponse.status).toBe(200);
     expect(landing).toContain('imf_dataframe_drop');
+    expect(landing).toContain('imf_get_lending_arrangements');
     expect(landing).toContain('IMF_ENABLE_DATAFRAME_DROP=true');
     expect(landing).toContain('CANVAS_PROVIDER_TYPE=duckdb');
   });
@@ -180,6 +189,7 @@ describe('dataframe tools DataCanvas gate', () => {
     expect(registered).toEqual(
       expect.arrayContaining(['imf_list_databases', 'imf_get_database', 'imf_query_dataset']),
     );
+    expect(registered).toContain('imf_get_lending_arrangements');
   });
 
   it('names both settings for dataframe-drop when neither the canvas nor the flag is set', async () => {

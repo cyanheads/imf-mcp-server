@@ -93,7 +93,12 @@ function start(cwd: string): Promise<Startup> {
   });
 }
 
-const BASE_TOOLS = ['imf_list_databases', 'imf_get_database', 'imf_query_dataset'];
+const BASE_TOOLS = [
+  'imf_list_databases',
+  'imf_get_database',
+  'imf_query_dataset',
+  'imf_get_lending_arrangements',
+];
 
 describe('startup of the built entry point', { timeout: 30_000 }, () => {
   it('defaults DataCanvas on: the describe and query dataframe tools are listed', async () => {
