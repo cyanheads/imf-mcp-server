@@ -133,6 +133,82 @@ it.each([false, true])(
   },
 );
 
+it('stages sparse WEO fields from the full selection, including fields first published after the preview', async () => {
+  const keys = Array.from({ length: 21 }, (_, index) => `C${index}.GGXWDG_NGDP.A`);
+  const coverage = { general_government_coverage: 'Central Government', accounting_basis: 'Cash' };
+  fetchData.mockResolvedValue({
+    publicationDate: edition,
+    updateDate: updated,
+    seriesAttributes: series,
+    seriesAttributesByKey: {
+      'C0.GGXWDG_NGDP.A': { ...series, ...coverage },
+      'C20.GGXWDG_NGDP.A': { ...series, projection_basis: 'Final projection.' },
+    },
+    observations: keys.map((series_key) => ({
+      series_key,
+      time_period: '2025',
+      value: 10,
+      status: null,
+    })),
+  });
+  const response = await runToolContract(imfQueryDataset, {
+    dataflow_id: 'WEO',
+    key: '*.GGXWDG_NGDP.A',
+    include_methodology_notes: true,
+    output_mode: 'canvas',
+  });
+  const result = imfQueryDataset.output.parse(response.structuredContent);
+  expect(result.series_attributes).toMatchObject(coverage);
+  expect(result.series_metadata).toHaveLength(20);
+  expect(result.series_metadata?.[0]).toMatchObject(coverage);
+  expect(result.series_metadata?.[1]).not.toHaveProperty('general_government_coverage');
+  const text = response.content
+    .map((block) => (block.type === 'text' ? block.text : ''))
+    .join('\n');
+  expect(text).toContain('"accounting_basis": "Cash"');
+  expect(text).toContain('"general_government_coverage": "Central Government"');
+  expect(text).toContain('projection_basis');
+  const [, rows, options] = registerTable.mock.calls[0]!;
+  expect(options.schema).toContainEqual({ name: 'projection_basis', type: 'VARCHAR' });
+  expect(rows[0]).toMatchObject({ ...coverage, projection_basis: null });
+  expect(rows[20]).toMatchObject({
+    general_government_coverage: null,
+    accounting_basis: null,
+    projection_basis: 'Final projection.',
+  });
+});
+
+it('discloses a sparse WEO field left unknown by a failed probe', async () => {
+  fetchData.mockResolvedValue({
+    publicationDate: edition,
+    updateDate: updated,
+    seriesAttributes: series,
+    seriesAttributesByKey: {
+      'EGY.PCPIPCH.A': { ...series, general_government_coverage: 'Central Government' },
+    },
+    observations: ['EGY', 'ARG'].map((country) => ({
+      series_key: `${country}.PCPIPCH.A`,
+      time_period: '2025',
+      value: 10,
+      status: null,
+    })),
+    unresolvedAttributes: { concepts: ['general_government_coverage'] },
+  });
+  const response = await runToolContract(imfQueryDataset, input);
+  const result = imfQueryDataset.output.parse(response.structuredContent);
+  expect(result.unresolved_attributes).toMatchObject({
+    concepts: ['general_government_coverage'],
+    series_count: 1,
+  });
+  const text = response.content
+    .map((block) => (block.type === 'text' ? block.text : ''))
+    .join('\n');
+  expect(text).toContain(result.unresolved_attributes!.guidance);
+  // An inflation series has no fiscal coverage, so a wider key is no promise that one exists.
+  expect(result.unresolved_attributes!.guidance).toContain('where the IMF publishes them');
+  expect(result.unresolved_attributes!.guidance).not.toContain('the portal reports');
+});
+
 it('keeps the WEO series metadata of an edition whose dates are unknown', async () => {
   fetchData.mockResolvedValue({
     publicationDate: null,

@@ -13,13 +13,12 @@ export const CODELIST_PREVIEW_LIMIT = 50;
 /**
  * Most codes, or hierarchy nodes, one selected-dimension page returns. It holds
  * the longest codelist a catalog dimension uses whole (`SDG` `CUST_BREAKDOWN`,
- * 5,001 codes) and keeps the heaviest run of codes in any codelist the portal
- * publishes under 1 MB on each response surface (2026-12-15).
+ * 5,001 codes on 2026-12-15). Optional definitions can add substantial text.
  */
 export const MAX_CODELIST_PAGE_LIMIT = 5_250;
 
 export interface CodelistPage {
-  codelist: Pick<CodelistEntry, 'id' | 'name'>[];
+  codelist: Pick<CodelistEntry, 'id' | 'name' | 'definition'>[];
   codelist_truncated: boolean;
   matched_count: number;
   next_offset?: number;
@@ -28,35 +27,62 @@ export interface CodelistPage {
   unfiltered_count: number;
 }
 
-/**
- * Build a case-insensitive predicate over an entry's searchable fields for one
- * filter. The filter splits on whitespace and commas, and an entry matches when
- * every token appears in at least one field — different tokens may match
- * different fields, and every other character stays literal inside its token
- * (`St.` keeps its dot). A filter made only of separators matches as one literal
- * substring, and a filter with no separator is one token, a plain substring
- * match. A field holding the whole filter literally holds every token too, so
- * splitting never loses a literal match.
- */
-export function createFilterMatcher(
-  filter: string,
-): (fields: readonly (string | undefined)[]) => boolean {
+interface SearchEntry {
+  description?: string;
+  id: string;
+  name: string | null;
+  nameIsFallback?: true;
+}
+
+function spellings(text: string) {
+  const literal = text.toLowerCase();
+  const folded = literal
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"');
+  const prose = folded.replace(/(?<=\p{L})\p{Pd}(?=\p{L})/gu, '');
+  return { literal, folded, prose };
+}
+
+/** Every token can match a different field. Keep literal substrings alongside spelling variants. */
+export function createFilterMatcher(filter: string) {
   const filterLower = filter.toLowerCase();
   const words = filterLower.split(/[\s,]+/).filter(Boolean);
-  const tokens = words.length > 0 ? words : [filterLower];
-  return (fields) => {
-    const haystacks = fields.flatMap((field) => (field ? [field.toLowerCase()] : []));
-    return tokens.every((token) => haystacks.some((haystack) => haystack.includes(token)));
+  const tokens = (words.length > 0 ? [...new Set(words)] : [filterLower]).map(spellings);
+  return (entry: SearchEntry) => {
+    const id = spellings(entry.id);
+    const labels = [entry.nameIsFallback ? null : entry.name, entry.description].flatMap((value) =>
+      value ? [spellings(value)] : [],
+    );
+    return tokens.every(
+      ({ literal, folded, prose }) =>
+        id.literal.includes(literal) ||
+        (folded !== '' && id.folded.includes(folded)) ||
+        labels.some(
+          (label) =>
+            label.literal.includes(literal) ||
+            (folded !== '' && label.folded.includes(folded)) ||
+            (prose !== '' && label.prose.includes(prose)),
+        ),
+    );
   };
 }
 
 /** Filter, then slice, one complete in-memory codelist without another upstream request. */
 export function projectCodelist(
   entries: readonly CodelistEntry[],
-  options: { filter?: string; limit?: number; offset?: number } = {},
+  options: { filter?: string; limit?: number; offset?: number; includeDefinitions?: boolean } = {},
 ): CodelistPage {
   const page = projectCodeRows(entries, options);
-  return { ...page, codelist: page.codelist.map(({ id, name }) => ({ id, name })) };
+  return {
+    ...page,
+    codelist: page.codelist.map(({ id, name, definition }) => ({
+      id,
+      name,
+      ...(options.includeDefinitions && definition ? { definition } : {}),
+    })),
+  };
 }
 
 /** Apply dimension filter and page controls to code rows, preserving additional fields. */
@@ -67,9 +93,7 @@ export function projectCodeRows<Entry extends { id: string; name: string | null 
   const offset = options.offset ?? 0;
   const limit = options.limit ?? CODELIST_PREVIEW_LIMIT;
   const matchesFilter = options.filter ? createFilterMatcher(options.filter) : undefined;
-  const matches = matchesFilter
-    ? entries.filter((entry) => matchesFilter([entry.id, entry.name ?? undefined]))
-    : [...entries];
+  const matches = matchesFilter ? entries.filter(matchesFilter) : [...entries];
   const codelist = matches.slice(offset, offset + limit);
   const nextOffset = offset + codelist.length;
 

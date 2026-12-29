@@ -21,7 +21,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
 import { areLimitsClamped } from '@/config/server-config.js';
 import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
-import { foldWholeKeys, nearestCodes, resolveCode } from '@/mcp-server/dataset-key.js';
+import { validateDatasetKey } from '@/mcp-server/dataset-key.js';
 import { requiresLiteralLabel, tableCell } from '@/mcp-server/markdown-table.js';
 import {
   DEFAULT_MISSING_SERIES_LIMIT,
@@ -47,9 +47,47 @@ import type {
   SeriesAttributes,
   UnresolvedGroupAttributes,
 } from '@/services/imf-sdmx/types.js';
-import { isWeoDataflow, WEO_GROUP_ATTRIBUTES } from '@/services/imf-sdmx/weo-attributes.js';
+import {
+  isWeoDataflow,
+  sparseWeoFields,
+  WEO_GROUP_ATTRIBUTES,
+  type WeoSeriesAttributes,
+} from '@/services/imf-sdmx/weo-attributes.js';
 
 const weoFields = {
+  general_government_coverage: z
+    .string()
+    .optional()
+    .describe(
+      'Levels of government covered by this WEO series. Check before comparing debt or deficits.',
+    ),
+  debt_instruments: z
+    .string()
+    .optional()
+    .describe('Instruments included in WEO gross and net debt.'),
+  debt_valuation: z.string().optional().describe('How WEO values debt instruments.'),
+  accounting_basis: z
+    .string()
+    .optional()
+    .describe('WEO accounting basis, such as Cash or Accrual.'),
+  methodology_manual: z
+    .string()
+    .optional()
+    .describe('Statistical manual used for this WEO series.'),
+  reporting_year: z.string().optional().describe('Start and end months of the WEO reporting year.'),
+  historical_data_source: z
+    .string()
+    .optional()
+    .describe('Source of the historical WEO observations.'),
+  projection_basis: z.string().optional().describe('Basis of WEO projections as published.'),
+  chain_weighted: z.string().optional().describe('WEO chain weighting statement.'),
+  harmonized_prices: z.string().optional().describe('WEO statement on price harmonization.'),
+  employment_type: z.string().optional().describe('Employment type covered by this WEO series.'),
+  oil_trade_coverage: z.string().optional().describe('Oil trade included in this WEO series.'),
+  primary_domestic_currency: z
+    .string()
+    .optional()
+    .describe('Primary domestic currency as published by WEO.'),
   latest_actual_annual_data: z
     .string()
     .nullable()
@@ -77,23 +115,28 @@ const weoFields = {
 };
 
 function weoMetadata(attributes: SeriesAttributes | undefined, includeNotes: boolean) {
-  return {
+  const metadata: WeoSeriesAttributes = {
     latest_actual_annual_data: attributes?.latest_actual_annual_data ?? null,
     base_year: attributes?.base_year ?? null,
     country_update_date: attributes?.country_update_date ?? null,
     ...(includeNotes ? { methodology_notes: attributes?.methodology_notes ?? null } : {}),
   };
+  for (const field of sparseWeoFields(includeNotes)) {
+    const value = attributes?.[field];
+    if (value !== undefined) metadata[field] = value;
+  }
+  return metadata;
 }
 
 /**
  * The notice for a query whose release metadata the portal refused to name
  * (`releaseMetadataRefused`): a null here is then unknown, not unpublished.
  */
-function releaseMetadataRefusedNotice(includeNotes: boolean): string {
+function releaseMetadataRefusedNotice(includeNotes: boolean, countryNotes: boolean): string {
   const fields = includeNotes
     ? 'publication_date, update_date and dataset_methodology_notes'
     : 'publication_date and update_date';
-  return `The IMF portal refused the request for this dataflow's release metadata, so it could not be read: ${fields} are null here but may be published. The observations are unaffected.`;
+  return `The IMF portal refused the request for this dataflow's release metadata, so it could not be read: ${fields}${countryNotes ? ' and country_methodology_notes entries' : ''} are null here but may be published. The observations are unaffected.`;
 }
 
 /** Serialized result size above which auto mode attempts to stage on DataCanvas. */
@@ -107,7 +150,7 @@ const IMF_DATA_PORTAL = 'https://data.imf.org/';
 
 /**
  * How a scale of `"0"` reads in formatted text. Scale is the power of ten the
- * IMF publishes a series in, and values already arrive in base units, so `"0"`
+ * IMF publishes a series in, and decoded values are in base units, so `"0"`
  * says only that the series is published in units. A bare `0` beside a value
  * reads as a quantity — as an observation of zero — so it is named instead,
  * and the formatted channel still says what the structured one does.
@@ -166,7 +209,7 @@ function describeCoverage(availableCodes: AvailabilityResult['available_codes'])
 const NOT_AVAILABLE_STATUSES = new Set(['na', 'n.a.']);
 
 /**
- * A null value carrying no status, or only a not-available marker, is padding:
+ * An observation with no measures and no status or only a not-available marker is padding:
  * calendar-padded series carry these for periods before data starts. Any other
  * status on a null value (`C`, `T`, `/temporarily removed …`) says something the
  * null does not, so that row is kept.
@@ -174,6 +217,8 @@ const NOT_AVAILABLE_STATUSES = new Set(['na', 'n.a.']);
 function isNullPadding(obs: Observation): boolean {
   return (
     obs.value === null &&
+    obs.text_value === undefined &&
+    obs.additional_measures === undefined &&
     (obs.status === null || NOT_AVAILABLE_STATUSES.has(obs.status.toLowerCase()))
   );
 }
@@ -218,80 +263,6 @@ function lastNPerSeries(observations: Observation[], n: number): Observation[] {
     return count < n;
   });
   return selected.reverse();
-}
-
-/** A key code missing from its position's codelist, as `invalid_key_code` reports it. */
-interface InvalidKeyCode {
-  /** Another dimension whose codelist holds the code, when one does. */
-  belongsTo?: string;
-  code: string;
-  dimension: string;
-  /** One-based key position. */
-  position: number;
-  suggestions: string[];
-}
-
-/** One rejected code as the error message names it, with its correction when there is one. */
-function describeInvalidCode({
-  belongsTo,
-  code,
-  dimension,
-  position,
-  suggestions,
-}: InvalidKeyCode): string {
-  const notes = [
-    ...(belongsTo ? [`belongs to ${belongsTo}, not ${dimension}`] : []),
-    ...(suggestions.length > 0 ? [`nearest ${dimension} codes: ${suggestions.join(', ')}`] : []),
-  ];
-  const detail =
-    notes.length > 0
-      ? notes.join(' — ')
-      : `no close match; page the ${dimension} codes with imf_get_database (dimension_id=${dimension}, codelist_filter)`;
-  return `position ${position} (${dimension}) '${code}' — ${detail}`;
-}
-
-/** Members dropped from one key position: how many were empty, how many repeated a code. */
-interface DroppedAtPosition {
-  dimension: string;
-  duplicate: number;
-  empty: number;
-  index: number;
-}
-
-/** The dropped-member notice text: one entry per position that lost a member, then the key queried. */
-function droppedMembersNotice(positions: DroppedAtPosition[], key: string): string {
-  const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
-  const entries = positions.map(({ dimension, duplicate, empty, index }) => {
-    const counts = [
-      ...(empty > 0 ? [plural(empty, 'empty + member')] : []),
-      ...(duplicate > 0 ? [plural(duplicate, 'duplicate + member')] : []),
-    ];
-    return `position ${index + 1} (${dimension}): ${counts.join(', ')}`;
-  });
-  return `Dropped from the key before the query — ${entries.join('; ')}. Queried as ${key}.`;
-}
-
-/**
- * The notice for + members dropped from the key, or undefined when none were:
- * per position, how many members were empty and how many repeated a code
- * already listed, and the key that was queried instead. `sent` holds each
- * position's trimmed members as given, `kept` the ones queried, and
- * `dimensions` each position's dimension id.
- */
-function describeDroppedMembers(
-  sent: string[][],
-  kept: string[][],
-  dimensions: readonly { id: string }[],
-  key: string,
-): string | undefined {
-  const dropped = sent.flatMap((members, index) => {
-    const empty = members.filter((member) => member === '').length;
-    const duplicate = members.length - empty - (kept[index]?.length ?? 0);
-    const dimension = dimensions[index]?.id ?? 'unknown';
-    return empty > 0 || duplicate > 0 ? [{ dimension, duplicate, empty, index }] : [];
-  });
-  if (dropped.length === 0) return;
-  return droppedMembersNotice(dropped, key);
 }
 
 /** The notice for observations whose period label the range filter could not read. */
@@ -343,10 +314,10 @@ function unresolvedGuidance({
   widenedDimension,
 }: UnresolvedGroupAttributes): string {
   const names = concepts.join(', ');
-  const failed = `The request that recovers ${names} for this + key failed, so a null ${concepts.join(' or ')} here does not mean the dataflow publishes none.`;
+  const failed = `The request that recovers ${names} for this + key failed. Missing or null values for these fields are unknown.`;
   return widenedKey
-    ? `${failed} Retry the query, or query key ${widenedKey} instead: the portal reports ${names} for it, and it matches every ${widenedDimension} code, so keep only the series requested here.`
-    : `${failed} Retry the query, or put * in place of the codes at one key position: the portal reports ${names} for a key with a *, and it then matches every code there, so keep only the series requested here.`;
+    ? `${failed} Retry the query, or query key ${widenedKey} instead: it returns these fields where the IMF publishes them, and it matches every ${widenedDimension} code, so keep only the series requested here.`
+    : `${failed} Retry the query, or put * in place of the codes at one key position: a key with a * returns these fields where the IMF publishes them, and it then matches every code there, so keep only the series requested here.`;
 }
 
 interface SeriesMetadata extends SeriesAttributes {
@@ -358,6 +329,7 @@ interface QueryDatasetResult {
   canvas_id?: string;
   code_labels: Array<z.infer<typeof codeLabelSchema>>;
   codes_table_name?: string | undefined;
+  country_methodology_notes?: Record<string, string | null> | undefined;
   dataflow_id: string;
   dataset_methodology_notes?: string | null | undefined;
   end_period?: string;
@@ -422,8 +394,11 @@ function formatQueryDataset(result: QueryDatasetResult) {
     value != null && (/[\r\n\t]/.test(value) || value.trim() !== value);
   if (
     result.code_labels?.some(({ dimension, code }) => [dimension, code].some(requiresJson)) ||
-    result.observations.some(({ series_key, time_period, status, reference_period }) =>
-      [series_key, time_period, status, reference_period].some(requiresJson),
+    result.observations.some(
+      ({ series_key, time_period, status, reference_period, text_value, additional_measures }) =>
+        text_value !== undefined ||
+        additional_measures !== undefined ||
+        [series_key, time_period, status, reference_period].some(requiresJson),
     ) ||
     [result.series_attributes, ...(result.series_metadata ?? [])].some(
       ({ unit, scale, reference_period }) => [unit, scale, reference_period].some(requiresJson),
@@ -494,6 +469,16 @@ function renderQueryDataset(result: QueryDatasetResult): string {
     );
   }
 
+  if (result.country_methodology_notes) {
+    const { country_methodology_notes } = result;
+    lines.push(
+      '\n**Country methodology notes**\n',
+      '```json',
+      JSON.stringify({ country_methodology_notes }, null, 2),
+      '```',
+    );
+  }
+
   // Only a WEO series carries these fields, null or not.
   if (result.series_attributes.latest_actual_annual_data !== undefined) {
     const primary = weoMetadata(
@@ -525,7 +510,7 @@ function renderQueryDataset(result: QueryDatasetResult): string {
   if (result.unresolved_attributes) {
     const { concepts, series_count, guidance } = result.unresolved_attributes;
     lines.push(
-      `\n**Attributes not recovered:** ${concepts.join(', ')} — null on ${series_count} series. ${guidance}`,
+      `\n**Attributes not recovered:** ${concepts.join(', ')} — unknown on ${series_count} series. ${guidance}`,
     );
   }
 
@@ -624,20 +609,20 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     'Every position must carry a code: use + to combine codes (e.g. USA+GBR.NGDP_RPCH.A) ' +
     'and * to match every code at a position (e.g. *.NGDP_RPCH.A for all countries); * stands alone and cannot join a + list. ' +
     "Codes are matched case-insensitively and checked against each dimension's codelist before the query — " +
-    'an unknown code is rejected with the nearest valid codes. ' +
+    'an unknown code is rejected with suggestions when available. A listed IMF counterpart (G20 → G120 in WEO) takes priority over ISO or spelling matches. ' +
     'Codelists from imf_get_database enumerate the code universe, not actual coverage — ' +
     'valid codes can still return no_data if the combination has no series. ' +
     'When a + key returns data for some requested series and none for others, missing_series names the empty ones, ' +
-    `${DEFAULT_MISSING_SERIES_LIMIT} by default and paged with missing_series_limit and missing_series_offset, each with the reason a query for it alone gives (no_data or no_data_in_range). ` +
-    'When the extra request that recovers the unit, scale, or decimals a + key suppresses fails, ' +
+    `${DEFAULT_MISSING_SERIES_LIMIT} by default and paged with missing_series_limit and missing_series_offset, with no_data, no_data_in_range or not_checked if the history lookup failed. ` +
+    'For WEO, check general_government_coverage before comparing debt or deficits. When recovery of attributes suppressed by a + key fails, ' +
     'unresolved_attributes names them and how to get them. ' +
     'start_period and end_period must be valid period strings (YYYY, YYYY-SN, YYYY-QN, ' +
-    'YYYY-MM, or a calendar-valid YYYY-MM-DD) with start_period no later than end_period; malformed or ' +
+    'YYYY-MM, YYYY-MNN, ISO week YYYY-Wnn, or a calendar-valid YYYY-MM-DD) with start_period no later than end_period; malformed or ' +
     'reversed ranges are rejected. ' +
     'A bound covers the whole period it names, so end_period 2023 includes 2023-M12 and 2023-Q4. ' +
     "last_n_observations keeps each series' last N observations — 1 is each series' latest value, " +
     'the cheap way to ask many countries for their latest figure. ' +
-    'Values are in base units everywhere, staged canvas rows included: scale is the power of ten the IMF ' +
+    'Text answers appear in text_value and further measures in additional_measures by ID. Values are in base units everywhere, staged canvas rows included: scale is the power of ten the IMF ' +
     'publishes a series in (value / 10^scale is the published figure), never a factor still to apply. ' +
     'With DataCanvas enabled (CANVAS_PROVIDER_TYPE=duckdb), auto mode stages results over 100,000 serialized characters, not counting missing_series, and previews the first 20 series and at most 100 observations. ' +
     'Use imf_dataframe_describe before imf_dataframe_query for SQL analysis. Inline results are complete, including when auto mode reaches the canvas cap. ' +
@@ -673,26 +658,26 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           'A * stands alone at its position — combined with other codes (USA+*) it is rejected. ' +
           'Codes are trimmed and matched case-insensitively (usa resolves to USA), empty and repeated + members are dropped ' +
           '(USA++GBR+USA is queried as USA+GBR, and notice says so), and the response echoes the canonical key. ' +
-          "A code missing from its dimension's codelist is rejected before the query, naming the nearest valid codes. " +
+          "A code missing from its dimension's codelist is rejected before the query. Suggested codes may have no series for the selected combination. " +
           'The portal limits the request URL, so a + list of a few hundred codes is rejected as too long — use * there, or split the codes across calls. ' +
           "Economy codes are the ones the dimension's codelist holds: on COUNTRY, USA not US, GBR not GB, DEU not DE; on REF_AREA and COUNTERPART_AREA, the 2-letter code, so NA_MAIN takes AE, not ARE.",
       ),
     start_period: blankAsUnset(z.string().trim().optional()).describe(
       'Start of time range (inclusive). Accepts any of YYYY (annual), ' +
         'YYYY-SN (semi-annual, e.g. 2023-S1), YYYY-QN (quarterly, e.g. 2023-Q1), ' +
-        'YYYY-MM (monthly), or a calendar-valid YYYY-MM-DD (daily), whatever the ' +
+        'YYYY-MM or YYYY-MNN (monthly), YYYY-Wnn (ISO week, Monday to Sunday), or a calendar-valid YYYY-MM-DD (daily), whatever the ' +
         "dataflow's frequency. The bound covers the whole period it names, so " +
         'start_period 2023 admits 2023-M01 and 2023-Q1. ' +
         'Observations before this period are excluded from the result.',
     ),
     end_period: blankAsUnset(z.string().trim().optional()).describe(
-      'End of time range (inclusive). Same formats as start_period, and must not ' +
+      'End of time range (inclusive). Same formats as start_period, including ISO week YYYY-Wnn, and must not ' +
         'be earlier than it. The bound covers the whole period it names, so ' +
         'end_period 2023 admits 2023-M12 and 2023-Q4. ' +
         'Observations after this period are excluded from the result.',
     ),
     include_methodology_notes: blankAsUnsetBoolean(z.boolean().optional()).describe(
-      'Include the full published methodology notes: the note on the dataset as a whole in dataset_methodology_notes and, for WEO (current and vintage editions), the note on each series in methodology_notes. Omit to leave notes out.',
+      'Include dataset_methodology_notes and, where attached to COUNTRY alone, country_methodology_notes. For WEO and its vintages include methodology_notes and published per-series details such as accounting_basis, debt_instruments, projection_basis and historical_data_source.',
     ),
     last_n_observations: blankAsUnsetNumber(
       countInput(STRICT_MAX_LAST_N_OBSERVATIONS).optional(),
@@ -761,7 +746,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
               .describe(
                 'Time label as emitted by the upstream API. Annual: YYYY (e.g. 2023). ' +
                   'Semi-annual: YYYY-SN (e.g. 2023-S1). Quarterly: YYYY-QN (e.g. 2023-Q1). ' +
-                  'Monthly: YYYY-MNN (e.g. 2023-M01, not YYYY-MM). Daily: YYYY-MM-DD (e.g. 2023-01-05). ' +
+                  'Monthly: YYYY-MNN (e.g. 2023-M01, not YYYY-MM). Weekly: YYYY-Wnn (e.g. 2026-W06). Daily: YYYY-MM-DD (e.g. 2023-01-05). ' +
                   'Every one of these is also accepted as a start_period/end_period bound, ' +
                   'so a label from this field can be passed straight back in.',
               ),
@@ -769,8 +754,20 @@ export const imfQueryDataset = tool('imf_query_dataset', {
               .number()
               .nullable()
               .describe(
-                'Observation value in base units, e.g. 29298025000000 for US GDP of $29.3 trillion; null when missing. ' +
+                'First measure in base units, e.g. 29298025000000 for US GDP of $29.3 trillion; null when missing or textual. ' +
                   "The series' scale is already reflected in it: never apply scale to this value.",
+              ),
+            text_value: z
+              .string()
+              .optional()
+              .describe(
+                'Verbatim first measure when it is text, with value null. Staged as VARCHAR when present in any selected row.',
+              ),
+            additional_measures: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe(
+                'Other populated measures as published, keyed by measure ID. Staged as JSON text in a VARCHAR column when present in any selected row.',
               ),
             status: z
               .string()
@@ -778,8 +775,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
               .describe(
                 'Observation status flag exactly as the dataflow publishes it, e.g. A, T, B, C, or NA; ' +
                   'null when the observation carries none. The flags are not a shared vocabulary across dataflows. ' +
-                  'A null value with no status, or whose only status is the not-available marker NA or n.a. (any letter case), is omitted as padding; ' +
-                  'a null value with any other status is returned.',
+                  'A row with no populated measures is omitted as padding only when the status is absent or NA or n.a. (any letter case).',
               ),
             reference_period: z
               .string()
@@ -812,6 +808,12 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       .nullable()
       .describe(
         "The IMF's update date for the dataset these observations come from, in the form of publication_date. Null when the dataflow publishes none, whether or not it has a publication_date, or when notice says the release metadata could not be read. The two are equal on some dataflows.",
+      ),
+    country_methodology_notes: z
+      .record(z.string(), z.string().nullable())
+      .optional()
+      .describe(
+        'Full English note or null for each COUNTRY code in the complete selection, including countries beyond a staged preview. Only with include_methodology_notes on flows attaching notes to COUNTRY alone. Check notice and unresolved_attributes for unavailable notes.',
       ),
     dataset_methodology_notes: z
       .string()
@@ -913,13 +915,14 @@ export const imfQueryDataset = tool('imf_query_dataset', {
               'unit',
               'scale',
               'decimals',
+              'country_methodology_notes',
               ...(Object.keys(WEO_GROUP_ATTRIBUTES) as (keyof typeof WEO_GROUP_ATTRIBUTES)[]),
             ]),
           )
           .describe('Attributes the recovery request failed to bring back, e.g. ["unit"].'),
         series_count: z
           .number()
-          .describe('Series in the result whose value for a listed attribute is null.'),
+          .describe('Series in the result missing a value for at least one listed attribute.'),
         guidance: z
           .string()
           .describe(
@@ -928,8 +931,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       })
       .optional()
       .describe(
-        'Present only when a + key on the dimension an attribute is grouped by left coded or WEO series attributes unresolved, ' +
-          'and the extra request that recovers them failed. A listed attribute that is null is then unknown, not unpublished. ' +
+        'Present when a + key suppressed group attributes and the recovery request failed. Missing or null values for the listed fields are then unknown. ' +
           'Absent when that request found no value — the dataflow publishes none — or was not needed.',
       ),
     missing_series: z
@@ -942,10 +944,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
                 'A requested series that returned no observation: one code per key position, * where the key has *, e.g. ASM.NGDP_RPCH.A.',
               ),
             reason: z
-              .enum(['no_data', 'no_data_in_range'])
+              .enum(['no_data', 'no_data_in_range', 'not_checked'])
               .describe(
-                'What a query for this series alone reports: no_data when it has no observations at all, ' +
-                  'no_data_in_range when it has some, but none inside start_period/end_period.',
+                'no_data when the series has no observations, no_data_in_range when all observations fall outside the bounds, or not_checked when the history lookup failed.',
               ),
             available_range: z
               .object({
@@ -1056,6 +1057,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: "Number of dot-separated segments in key does not match the dataflow's DSD dimension count",
       severity: 'warning',
+      thrownBy: 'service',
       recovery:
         'Call imf_get_database to get the correct key_format for this dataflow, then reconstruct the key.',
     },
@@ -1064,6 +1066,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A dot-separated position in key is empty or blank, or holds only empty + members (USA.NGDP_RPCH.+), which matches no series upstream',
       severity: 'warning',
+      thrownBy: 'service',
       recovery:
         'Put * at that position to match every code there, or a code from imf_get_database to pin it.',
     },
@@ -1072,6 +1075,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A key position combines * with other codes in a + list, where the portal ignores the * and returns only the listed codes',
       severity: 'warning',
+      thrownBy: 'service',
       recovery:
         'Use * alone at that position to match every code there, or list the wanted codes joined with +.',
     },
@@ -1080,6 +1084,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       code: JsonRpcErrorCode.ValidationError,
       when: "A key code is not in its dimension's codelist, checked before any data request",
       severity: 'warning',
+      thrownBy: 'service',
       recovery:
         "Replace each named code with one from its dimension's codelist — a suggested code, or one found with imf_get_database using dimension_id and codelist_filter.",
     },
@@ -1088,6 +1093,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'The IMF portal refused the data request because its URL is too long — a + list of a few hundred codes at one position',
       severity: 'warning',
+      thrownBy: 'service',
       recovery:
         'Put * at the position the message names to match every code there, or split its codes across several calls.',
     },
@@ -1097,7 +1103,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       when: 'start_period or end_period is not one of the recognized period formats',
       severity: 'warning',
       recovery:
-        'Use YYYY (annual), YYYY-SN (semi-annual), YYYY-QN (quarterly, e.g. 2023-Q1), YYYY-MM (monthly), or a calendar-valid YYYY-MM-DD (daily).',
+        'Use YYYY (annual), YYYY-SN (semi-annual), YYYY-QN (quarterly, e.g. 2023-Q1), YYYY-MM or YYYY-MNN (monthly), YYYY-Wnn (ISO week), or a calendar-valid YYYY-MM-DD (daily).',
     },
     {
       reason: 'invalid_period_range',
@@ -1210,8 +1216,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * Reject malformed or reversed period bounds before any upstream call.
      * periodSpan() returns null for unrecognized input; the per-observation
      * filter treats null as "don't filter", but as INPUT a null bound must be
-     * fatal. Period filtering is client-side (IMF ignores startPeriod/endPeriod),
-     * so rejecting known-bad input early is free and skips a wasted round-trip.
+     * fatal. Validate both bounds before constructing the portal filter.
      */
     const startSpan = input.start_period ? periodSpan(input.start_period) : null;
     const endSpan = input.end_period ? periodSpan(input.end_period) : null;
@@ -1219,14 +1224,14 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     if (input.start_period && startSpan === null) {
       throw ctx.fail(
         'invalid_period_format',
-        `start_period '${input.start_period}' is not a recognized period format (expected YYYY, YYYY-SN, YYYY-QN, YYYY-MM, or YYYY-MM-DD)`,
+        `start_period '${input.start_period}' is not a recognized period format (expected YYYY, YYYY-SN, YYYY-QN, YYYY-MM, YYYY-MNN, YYYY-Wnn, or YYYY-MM-DD)`,
         { field: 'start_period', value: input.start_period },
       );
     }
     if (input.end_period && endSpan === null) {
       throw ctx.fail(
         'invalid_period_format',
-        `end_period '${input.end_period}' is not a recognized period format (expected YYYY, YYYY-SN, YYYY-QN, YYYY-MM, or YYYY-MM-DD)`,
+        `end_period '${input.end_period}' is not a recognized period format (expected YYYY, YYYY-SN, YYYY-QN, YYYY-MM, YYYY-MNN, YYYY-Wnn, or YYYY-MM-DD)`,
         { field: 'end_period', value: input.end_period },
       );
     }
@@ -1280,201 +1285,11 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       throw ctx.fail('structure_unavailable', msg);
     }
 
-    /**
-     * The portal matches codes case- and whitespace-sensitively, answering a
-     * padded or lowercased code with HTTP 200 and zero series. Trim every
-     * position and + member here; the codelist check below restores each code's
-     * canonical spelling. Empty and repeated + members are dropped in the same
-     * step: the portal ignores an empty member but counts a repeated one toward
-     * its URL-length limit, and a position whose members were all blank is left
-     * empty so it fails as one. Every check below sees the key that is sent.
-     */
-    const originalSegments = input.key.split('.');
-    const expectedDims = structure.dimensions.length;
-    const whole =
-      originalSegments.length !== expectedDims
-        ? foldWholeKeys(input.key, structure.dimensions)
-        : undefined;
-    if (whole && whole.kind !== 'exact') {
-      const detail =
-        whole.kind === 'broader'
-          ? `combining their positions would select ${whole.additional} additional combinations`
-          : 'a wildcard shares a position with a literal code across the keys';
-      throw ctx.fail(
-        'key_dimension_mismatch',
-        `The input joins whole series keys with +; ${detail}.`,
-        {
-          keySegments: originalSegments.length,
-          expectedDimensions: expectedDims,
-          keyFormat: structure.keyFormat,
-          recovery: {
-            hint: 'Send the whole series keys in separate calls, or group only keys that form an exact grid.',
-          },
-        },
-      );
-    }
-    const sentMembers = (whole?.key ?? input.key)
-      .split('.')
-      .map((segment) => segment.split('+').map((member) => member.trim()));
-    const keySegments = sentMembers.map((members) =>
-      [...new Set(members.filter((member) => member !== ''))].join('+'),
+    const { key, keyMembers, notices, keyTooLong } = validateDatasetKey(
+      input.key,
+      structure,
+      ctx.fail,
     );
-    const trimmedKey = keySegments.join('.');
-    const namePositions = (indexes: number[]) =>
-      indexes
-        .map((index) => `${index + 1} (${structure.dimensions[index]?.id ?? 'unknown'})`)
-        .join(', ');
-
-    // Validate key dimension count
-    if (expectedDims > 0 && keySegments.length !== expectedDims) {
-      throw ctx.fail(
-        'key_dimension_mismatch',
-        `Key has ${keySegments.length} segment(s) but dataflow '${dataflowId}' has ${expectedDims} dimension(s) (${structure.keyFormat})`,
-        {
-          keySegments: keySegments.length,
-          expectedDimensions: expectedDims,
-          keyFormat: structure.keyFormat,
-        },
-      );
-    }
-
-    /**
-     * Reject blank positions before the data fetch. An empty segment is not a
-     * wildcard upstream — it matches zero series and returns HTTP 200, which
-     * would surface as a `no_data` blaming the codes. Rejecting names the `*`
-     * that does wildcard the position, and keeps a template-substitution slip
-     * from silently widening a one-series query to the whole dimension.
-     */
-    const blankPositions = keySegments.flatMap((segment, index) => (segment === '' ? [index] : []));
-    if (blankPositions.length > 0) {
-      const blankList = blankPositions.some((index) => (sentMembers[index]?.length ?? 0) > 1)
-        ? ' A + list whose members are all blank is empty too.'
-        : '';
-      /**
-       * The key and * are what the caller sends back, so content[] renders them
-       * as code spans rather than escaping them to \*. The key format names
-       * dimensions, never a value the caller sends, and stays escaped text.
-       */
-      throw ctx.fail(
-        'empty_key_segment',
-        `Key '${trimmedKey}' leaves position ${namePositions(blankPositions)} empty.${blankList} An empty position matches no series — use * to match every code there. Key format: ${structure.keyFormat}`,
-        {
-          key: trimmedKey,
-          emptyPositions: blankPositions.map((index) => index + 1),
-          keyFormat: structure.keyFormat,
-        },
-        { literals: [trimmedKey, '*'] },
-      );
-    }
-
-    /**
-     * `*` inside a + list is not a wildcard upstream: the portal drops it and
-     * answers for the listed codes alone (USA+* returns USA only), a silent
-     * subset of what the caller asked for.
-     */
-    const wildcardPositions = keySegments.flatMap((segment, index) => {
-      const members = segment.split('+');
-      return members.length > 1 && members.includes('*') ? [index] : [];
-    });
-    if (wildcardPositions.length > 0) {
-      throw ctx.fail(
-        'wildcard_in_code_list',
-        `Key '${trimmedKey}' combines * with other codes at position ${namePositions(wildcardPositions)}. The portal ignores * inside a + list and returns only the listed codes — use * alone to match every code there, or list the codes. Key format: ${structure.keyFormat}`,
-        {
-          key: trimmedKey,
-          positions: wildcardPositions.map((index) => index + 1),
-          keyFormat: structure.keyFormat,
-        },
-        { literals: [trimmedKey, '*'] },
-      );
-    }
-
-    /**
-     * Resolve every code against its own dimension's codelist before the fetch.
-     * An unknown code otherwise comes back as HTTP 200 with zero series and is
-     * misdiagnosed as missing coverage. `*` and positions whose codelist resolved
-     * empty pass through unchecked. Two spellings of one code resolve to one
-     * member, so the repeat is dropped here, as an exact one was above.
-     */
-    const invalidCodes: InvalidKeyCode[] = [];
-    const keyMembers = keySegments.map((segment, index) => {
-      const dimension = structure.dimensions[index];
-      const members = segment.split('+');
-      if (!dimension || dimension.codelist.length === 0) return members;
-      const resolved = members.map((member) => {
-        if (member === '*') return member;
-        const canonical = resolveCode(member, dimension.codelist);
-        if (canonical) return canonical;
-        const belongsTo = structure.dimensions.find(
-          (other) => other !== dimension && resolveCode(member, other.codelist),
-        )?.id;
-        invalidCodes.push({
-          position: index + 1,
-          dimension: dimension.id,
-          code: member,
-          suggestions: nearestCodes(member, dimension.codelist),
-          ...(belongsTo ? { belongsTo } : {}),
-        });
-        return member;
-      });
-      return [...new Set(resolved)];
-    });
-    if (invalidCodes.length > 0) {
-      throw ctx.fail(
-        'invalid_key_code',
-        `Key '${trimmedKey}' uses ${invalidCodes.length} code(s) not in the codelist for their position: ${invalidCodes.map(describeInvalidCode).join('; ')}. Key format: ${structure.keyFormat}`,
-        { key: trimmedKey, invalidCodes, keyFormat: structure.keyFormat },
-        {
-          literals: [
-            trimmedKey,
-            ...invalidCodes.flatMap(({ code, suggestions }) => [code, ...suggestions]),
-          ],
-        },
-      );
-    }
-    /**
-     * The normalized key: trimmed, in codelist spelling, with no empty or
-     * repeated member. It drives the data request, both availability probes,
-     * every message, and the `key` echo; `keyMembers` holds its codes per position.
-     */
-    const key = keyMembers.map((members) => members.join('+')).join('.');
-
-    /**
-     * Every notice the response carries, composed into the one `notice` slot in
-     * the order they arise. All but the one `missing_series_offset` draws count
-     * toward automatic placement.
-     */
-    const notices: string[] = [];
-    if (whole)
-      notices.push(`Queried as ${key}, which selects the same series as the joined whole keys.`);
-    const droppedNotice = describeDroppedMembers(
-      sentMembers,
-      keyMembers,
-      structure.dimensions,
-      key,
-    );
-    if (droppedNotice) notices.push(droppedNotice);
-
-    /**
-     * The portal refuses a request URL past its length limit without saying
-     * which part is long; the position listing the most characters is the one
-     * a `*` or a split shortens most.
-     */
-    const keyTooLong = () => {
-      const lengths = keyMembers.map((members) => encodeURIComponent(members.join('+')).length);
-      const index = lengths.indexOf(Math.max(...lengths));
-      const memberCount = keyMembers[index]?.length ?? 0;
-      return ctx.fail(
-        'key_too_long',
-        `Key is too long for one IMF data request — the portal refused the request URL for its length. Its longest part is position ${namePositions([index])}, which lists ${memberCount} code${memberCount === 1 ? '' : 's'}.`,
-        {
-          position: index + 1,
-          dimension: structure.dimensions[index]?.id,
-          memberCount,
-          keyLength: key.length,
-        },
-      );
-    };
 
     // Fetch data
     // Preserve the service's actual McpError code, reason, retryability, and
@@ -1484,20 +1299,23 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     const fetchObservations = (
       lastNObservations: number | undefined,
       attributes: typeof structure | undefined,
+      historyKey?: string,
+      observationsOnly = false,
     ) =>
       svc
         .fetchData(
           dataflow.agencyId,
           dataflowId,
           dataflow.version,
-          key,
-          input.start_period,
-          input.end_period,
+          historyKey ?? key,
+          historyKey === undefined ? input.start_period : undefined,
+          historyKey === undefined ? input.end_period : undefined,
           ctx,
           ctx.signal,
           lastNObservations,
-          includeNotes,
+          includeNotes && !observationsOnly,
           attributes,
+          observationsOnly,
         )
         .catch((err: unknown) => {
           if (err instanceof McpError && err.data?.reason === 'key_too_long') throw keyTooLong();
@@ -1505,15 +1323,15 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         });
 
     /**
-     * The portal honors `lastNObservations` per series but ignores the period
-     * bounds, so N is forwarded only when no bound is set; with one, the range
-     * is applied locally and N selected inside it. The portal also counts null
+     * The portal filter includes a margin beyond the end bound. Select N
+     * locally in that case so later rows cannot displace in-range observations.
+     * A start bound alone cannot hide newer rows. The portal also counts null
      * padding toward N, so a series whose last N cells hold padding would lose
      * real rows in the drop below: when one came back with N cells and padding
      * among them, the request is fetched again in full and N selected locally.
      */
     const lastN = input.last_n_observations;
-    const forwardedN = input.start_period || input.end_period ? undefined : lastN;
+    const forwardedN = input.end_period ? undefined : lastN;
     let queryResult = await fetchObservations(forwardedN, structure);
     let { releaseMetadataRefused } = queryResult;
     if (forwardedN !== undefined && paddingHidesRows(queryResult.observations, forwardedN)) {
@@ -1529,14 +1347,26 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       );
       releaseMetadataRefused ??= queryResult.releaseMetadataRefused;
     }
-    if (releaseMetadataRefused) notices.push(releaseMetadataRefusedNotice(includeNotes));
-    const nonPaddingObservations = queryResult.observations.filter((obs) => !isNullPadding(obs));
-
-    // Apply period filter server-side (startSpan / endSpan validated at handler top).
-    const filteredObservations =
-      startSpan || endSpan
-        ? nonPaddingObservations.filter((obs) => periodInRange(obs.time_period, startSpan, endSpan))
-        : nonPaddingObservations;
+    const bounded = Boolean(startSpan || endSpan);
+    const inRange = (obs: Observation) => periodInRange(obs.time_period, startSpan, endSpan);
+    let nonPaddingObservations = queryResult.observations.filter((obs) => !isNullPadding(obs));
+    let filteredObservations = bounded
+      ? nonPaddingObservations.filter(inRange)
+      : nonPaddingObservations;
+    // A margin-only or padding-only answer cannot establish absence or the full range.
+    if (bounded && filteredObservations.length === 0) {
+      queryResult = await fetchObservations(
+        undefined,
+        releaseMetadataRefused ? undefined : structure,
+        key,
+      );
+      releaseMetadataRefused ??= queryResult.releaseMetadataRefused;
+      nonPaddingObservations = queryResult.observations.filter((obs) => !isNullPadding(obs));
+      filteredObservations = nonPaddingObservations.filter(inRange);
+    }
+    const countryNotesRequested = includeNotes && structure.countryMethodologyNotes === true;
+    if (releaseMetadataRefused)
+      notices.push(releaseMetadataRefusedNotice(includeNotes, countryNotesRequested));
 
     /**
      * The requested range emptied a response that did carry data. That is a
@@ -1551,21 +1381,22 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         `Key '${key}' in '${dataflowId}' has data, but none within the requested range (${requested}). ` +
         `${nonPaddingObservations.length} observation(s) were returned, spanning ${first} – ${last}.`;
 
-      throw ctx.fail('no_data_in_range', message, {
-        key,
-        dataflowId,
-        requested_range: {
-          ...(input.start_period ? { start_period: input.start_period } : {}),
-          ...(input.end_period ? { end_period: input.end_period } : {}),
+      throw ctx.fail(
+        'no_data_in_range',
+        message,
+        {
+          key,
+          dataflowId,
+          requested_range: {
+            ...(input.start_period ? { start_period: input.start_period } : {}),
+            ...(input.end_period ? { end_period: input.end_period } : {}),
+          },
+          available_range: { first, last },
+          excluded_observation_count: nonPaddingObservations.length,
+          ...ctx.recoveryFor('no_data_in_range'),
         },
-        available_range: { first, last },
-        excluded_observation_count: nonPaddingObservations.length,
-        // The contract's static hint cannot name the window, so this throw-site
-        // hint overrides it — the observed range is the whole point here.
-        recovery: {
-          hint: `The key is valid — data spans ${first} – ${last}. Set start_period/end_period to overlap that window, or omit both for the full series.`,
-        },
-      });
+        { literals: [key] },
+      );
     }
 
     // Upstream returned nothing for this key — a coverage question, so enrich
@@ -1595,7 +1426,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           : null;
 
       let noDataMsg: string;
-      let recoveryHint: string | undefined;
+      let recoveryHint: string;
+      const literals = [key];
 
       if (
         availability &&
@@ -1626,9 +1458,10 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           `'${firstCode}' has 0 series in '${dataflowId}' — ` +
           `this code has no coverage in this dataflow.${totalLine} ` +
           `Coverage is narrower than the codelist; check availability rather than the codelist to pick codes.${coverageLine}`;
-        recoveryHint =
-          `'${firstCode}' is not covered in '${dataflowId}'. ` +
-          `Try a different code — the codelist may include codes with no actual data.${coverageLine}`;
+        recoveryHint = coverage
+          ? 'Choose a different code from the list or page imf_get_database with available_only=true and dimension_id.'
+          : 'Check imf_get_database with available_only=true for a different code or choose another dataflow.';
+        literals.push(firstCode);
       } else if (availability) {
         // A capped dimension states how many of how many it is showing —
         // an unannotated slice reads as the full set (see AvailabilityDimension).
@@ -1641,9 +1474,9 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           `No data for key '${key}' in '${dataflowId}' ` +
           `(${availability.series_count} series exist for '${firstCode}', but this combination has none). ` +
           `Available codes per dimension: ${dimLines}.${timeLine}`;
-        recoveryHint =
-          `The combination is wrong — '${firstCode}' has ${availability.series_count} series but not for this key. ` +
-          `Available codes: ${dimLines}.${timeLine}`;
+        const scope = keyMembers.map((_, index) => (index === 0 ? firstCode : '*')).join('.');
+        recoveryHint = `Choose codes from this coverage or page imf_get_database with available_only=true, dimension_id and key '${scope}'.`;
+        literals.push(scope);
       } else {
         // The static recovery reads availability context, which this error has none of.
         noDataMsg = `No data returned for key '${key}' in dataflow '${dataflowId}'`;
@@ -1652,13 +1485,18 @@ export const imfQueryDataset = tool('imf_query_dataset', {
           `Retry the query, or call imf_get_database for '${dataflowId}' with available_only=true to list the codes that have data.`;
       }
 
-      throw ctx.fail('no_data', noDataMsg, {
-        key,
-        dataflowId,
-        ...(availability ? { availability } : {}),
-        ...(dataflowAvailability ? { dataflow_availability: dataflowAvailability } : {}),
-        ...(recoveryHint ? { recovery: { hint: recoveryHint } } : {}),
-      });
+      throw ctx.fail(
+        'no_data',
+        noDataMsg,
+        {
+          key,
+          dataflowId,
+          ...(availability ? { availability } : {}),
+          ...(dataflowAvailability ? { dataflow_availability: dataflowAvailability } : {}),
+          recovery: { hint: recoveryHint },
+        },
+        { literals },
+      );
     }
 
     /**
@@ -1697,10 +1535,29 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       'missing_series_limit',
       ctx,
     );
-    const missing = findMissingSeries(keyMembers, filteredObservations, nonPaddingObservations, {
-      limit: missingLimit,
-      offset: input.missing_series_offset,
-    });
+    const readHistory = async (pageKey: string) => {
+      try {
+        const history = await fetchObservations(undefined, undefined, pageKey, true);
+        return history.observations.filter((obs) => !isNullPadding(obs));
+      } catch (err) {
+        if (
+          ctx.signal.aborted ||
+          !(err instanceof McpError) ||
+          err.code === JsonRpcErrorCode.RequestCancelled
+        )
+          throw err;
+        notices.push(
+          'The history lookup for this missing_series page failed. Entries marked not_checked may have observations outside the requested range. Retry the page to check.',
+        );
+        return;
+      }
+    };
+    const missing = await findMissingSeries(
+      keyMembers,
+      filteredObservations,
+      { limit: missingLimit, offset: input.missing_series_offset },
+      bounded ? readHistory : undefined,
+    );
     if (missing && missingLimit !== input.missing_series_limit) {
       ctx.enrich({
         missing_series_requested_limit: input.missing_series_limit,
@@ -1723,6 +1580,24 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      */
     const weo = isWeoDataflow(dataflow.agencyId, dataflowId);
     const seriesKeys = [...new Set(selectedObservations.map((obs) => obs.series_key))];
+    const countryIndex = structure.dimensions.findIndex(({ id }) => id === 'COUNTRY');
+    const countryOf = (seriesKey: string) => {
+      const country = seriesKey.split('.')[countryIndex];
+      if (!country) {
+        throw ctx.fail(
+          'data_unavailable',
+          'An IMF series is missing the country needed to identify its methodology note.',
+        );
+      }
+      return country;
+    };
+    const countryNotes: Record<string, string | null> = Object.create(null);
+    if (countryNotesRequested) {
+      for (const seriesKey of seriesKeys) {
+        const country = countryOf(seriesKey);
+        countryNotes[country] = queryResult.countryMethodologyNotes?.[country] ?? null;
+      }
+    }
     const weoAttributesBySeries = new Map<string, SeriesAttributes>();
     const attributesFor = (seriesKey: string): SeriesAttributes => {
       const own = queryResult.seriesAttributesByKey[seriesKey];
@@ -1778,7 +1653,11 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     const unresolvedSeriesCount = unresolved
       ? seriesKeys.filter((seriesKey) => {
           const attrs = attributesFor(seriesKey);
-          return unresolved.concepts.some((concept) => attrs[concept] === null);
+          return unresolved.concepts.some((concept) =>
+            concept === 'country_methodology_notes'
+              ? countryNotes[countryOf(seriesKey)] === null
+              : attrs[concept] == null,
+          );
         }).length
       : 0;
     const unresolvedAttributes =
@@ -1807,6 +1686,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       series_attributes: seriesAttributes,
       publication_date: queryResult.publicationDate,
       update_date: queryResult.updateDate,
+      ...(countryNotesRequested ? { country_methodology_notes: countryNotes } : {}),
       ...(includeNotes
         ? { dataset_methodology_notes: queryResult.datasetMethodologyNotes ?? null }
         : {}),
@@ -1900,7 +1780,11 @@ export const imfQueryDataset = tool('imf_query_dataset', {
     const previewKeys = seriesKeys.slice(0, STAGED_PREVIEW_SERIES);
     const preview = stagedPreview(selectedObservations, new Set(previewKeys));
     const codesTableName = `${tableName}_codes`;
-    const weoColumns = weo ? Object.keys(weoMetadata(undefined, includeNotes)) : [];
+    const weoColumns = weo
+      ? (Object.keys(weoFields) as (keyof WeoSeriesAttributes)[]).filter((field) =>
+          seriesKeys.some((key) => attributesFor(key)[field] !== undefined),
+        )
+      : [];
     const sqlAttributes = [
       'series_key',
       'unit',
@@ -1919,6 +1803,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
      * VARCHAR. One entry per field of the row mapping below, in the same order.
      * The dataset's note has none: it would repeat thousands of characters on every row.
      */
+    const hasText = selectedObservations.some((obs) => obs.text_value !== undefined);
+    const hasAdditional = selectedObservations.some((obs) => obs.additional_measures !== undefined);
     const schema: ColumnSchema[] = [
       { name: 'dataflow_id', type: 'VARCHAR' },
       { name: 'series_key', type: 'VARCHAR' },
@@ -1933,6 +1819,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       { name: 'publication_date', type: 'VARCHAR' },
       { name: 'update_date', type: 'VARCHAR' },
       ...weoColumns.map((name) => ({ name, type: 'VARCHAR' as const })),
+      ...(hasText ? [{ name: 'text_value', type: 'VARCHAR' as const }] : []),
+      ...(hasAdditional ? [{ name: 'additional_measures', type: 'VARCHAR' as const }] : []),
     ];
     const rows = selectedObservations.map((obs) => {
       const attrs = attributesFor(obs.series_key);
@@ -1949,7 +1837,17 @@ export const imfQueryDataset = tool('imf_query_dataset', {
         reference_period: obs.reference_period ?? null,
         publication_date: queryResult.publicationDate,
         update_date: queryResult.updateDate,
-        ...(weo ? weoMetadata(attrs, includeNotes) : {}),
+        ...(weo
+          ? Object.fromEntries(weoColumns.map((field) => [field, attrs[field] ?? null]))
+          : {}),
+        ...(hasText ? { text_value: obs.text_value ?? null } : {}),
+        ...(hasAdditional
+          ? {
+              additional_measures: obs.additional_measures
+                ? JSON.stringify(obs.additional_measures)
+                : null,
+            }
+          : {}),
       };
     });
     const labelSchema: ColumnSchema[] = [

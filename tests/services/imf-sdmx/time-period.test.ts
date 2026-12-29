@@ -9,7 +9,12 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { constraintTimeRange, periodSpan, sortByPeriod } from '@/services/imf-sdmx/time-period.js';
+import {
+  constraintTimeRange,
+  periodSpan,
+  portalTimeFilter,
+  sortByPeriod,
+} from '@/services/imf-sdmx/time-period.js';
 
 const row = (time_period: string, series_key = 'USA') => ({ series_key, time_period });
 const labels = (rows: Array<{ time_period: string }>) => rows.map((r) => r.time_period);
@@ -28,9 +33,10 @@ const interleave = <T>(items: T[]) => [
   ...items.filter((_, index) => index % 3 === 1),
 ];
 
-/** One year of every label shape the portal serves (A, S, Q, M, D), in span order. */
+/** One year of every label shape the portal serves (A, S, Q, M, W, D), in span order. */
 const YEAR_IN_SPAN_ORDER = [
   '1996-01-01',
+  '1996-W01',
   '1996-M01',
   '1996-Q1',
   '1996-S1',
@@ -57,6 +63,39 @@ const YEAR_IN_SPAN_ORDER = [
   '1996-12-31',
   '1997-01-01',
 ];
+
+describe('periodSpan', () => {
+  it.each([
+    ['2024-02-29', 20240229, 20240229],
+    ['2025-W32', 20250804, 20250810],
+    ['2026-W01', 20251229, 20260104],
+    ['2026-W53', 20261228, 20270103],
+    ['2020-W53', 20201228, 20210103],
+    ['2021-W01', 20210104, 20210110],
+    ['0099-W01', 981229, 990104],
+  ])('resolves %s to inclusive calendar days', (label, lo, hi) => {
+    expect(periodSpan(label)).toEqual({ lo, hi });
+  });
+
+  it.each(['2025-W53', '2026-W00', '2026-W54', '2026-W1', '2026-W001', '2025-02-29'])(
+    'refuses %s',
+    (label) => expect(periodSpan(label)).toBeNull(),
+  );
+});
+
+describe('portalTimeFilter', () => {
+  it.each([
+    ['2019', '2021', 'ge:2018-12-26+le:2022-01-06'],
+    ['2024-06-01', undefined, 'ge:2023-12-26'],
+    [undefined, '2024-M03', 'le:2025-01-06'],
+    ['2026-W01', '2026-W53', 'ge:2024-12-26+le:2028-01-06'],
+    ['0001', '9999', undefined],
+    ['0002', '9998', 'ge:0001-12-26+le:9999-01-06'],
+    [undefined, undefined, undefined],
+  ])('retains every period overlapping %s through %s', (start, end, filter) => {
+    expect(portalTimeFilter(start, end)).toBe(filter);
+  });
+});
 
 describe('sortByPeriod (#74)', () => {
   it.each([
@@ -109,6 +148,7 @@ describe('sortByPeriod (#74)', () => {
     ['semi-annual', ['2024-S1', '2024-S2', '2025-S1', '2025-S2']],
     ['quarterly', ['1996-Q1', '1996-Q2', '1996-Q4', '1997-Q1']],
     ['monthly', ['1996-M01', '1996-M09', '1996-M10', '1996-M12', '1997-M01']],
+    ['weekly', ['2025-W32', '2025-W46', '2026-W01', '2026-W53']],
     ['daily', ['2004-07-07', '2004-07-08', '2004-12-31', '2005-01-01']],
   ])('keeps a single-frequency (%s) result in label-string order', (_name, periods) => {
     const rows = ['USA', 'GBR', 'DEU'].flatMap((economy) =>
@@ -142,15 +182,15 @@ describe('sortByPeriod (#74)', () => {
   });
 
   it('sorts a label periodSpan cannot read after every label it can, by string among themselves', () => {
-    const fixture = ['bogus', '2020-W05', '2030', '1995-W01', '1990-M01'].map((label) =>
+    const fixture = ['bogus', '2020-X05', '2030', '1995-X01', '1990-M01'].map((label) =>
       row(label),
     );
 
     expect(labels(sortByPeriod(fixture))).toEqual([
       '1990-M01',
       '2030',
-      '1995-W01',
-      '2020-W05',
+      '1995-X01',
+      '2020-X05',
       'bogus',
     ]);
   });

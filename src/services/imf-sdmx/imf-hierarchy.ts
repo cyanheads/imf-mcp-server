@@ -1,6 +1,7 @@
 /** IMF SDMX hierarchy normalization, including mixed-codelist occurrences. */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { codeDefinition, resolveVersion } from './structure-reference.js';
 import type { ArtefactRef } from './types.js';
 
 const identity = z.object({
@@ -16,7 +17,14 @@ const labels = z.object({
 const hierarchy = identity.extend(labels.shape);
 const hierarchyTree = hierarchy.extend({ hierarchicalCodes: z.array(z.unknown()) });
 const codelist = identity.extend({
-  codes: z.array(labels.extend({ id: z.string().min(1) })).optional(),
+  codes: z
+    .array(
+      labels.extend({
+        id: z.string().min(1),
+        descriptions: z.object({ en: z.string().optional() }).optional(),
+      }),
+    )
+    .optional(),
 });
 
 const parentEnvelope = z.object({
@@ -73,6 +81,7 @@ export function normalizeHierarchyParents(raw: unknown, ref: ArtefactRef) {
 /** One occurrence within an IMF hierarchy version. */
 export interface HierarchyRow {
   codelist_ref: string;
+  definition?: string;
   depth: number;
   id: string;
   name: string | null;
@@ -89,14 +98,22 @@ export function normalizeHierarchy(raw: unknown, ref: ArtefactRef) {
 
   const lists = new Map<
     string,
-    Array<{ version: string; names: Map<string, string | undefined> }>
+    Array<{ version: string; codes: Map<string, { name: string | null; definition?: string }> }>
   >();
   for (const item of data.codelists ?? []) {
     const key = `${item.agencyID}:${item.id}`;
     const versions = lists.get(key) ?? [];
     versions.push({
       version: item.version,
-      names: new Map(item.codes?.map((code) => [code.id, code.names?.en ?? code.name])),
+      codes: new Map(
+        item.codes?.map((code) => {
+          const label = code.names?.en ?? code.name;
+          return [
+            code.id,
+            { name: label ?? null, ...codeDefinition(code.descriptions?.en, label) },
+          ];
+        }),
+      ),
     });
     lists.set(key, versions);
   }
@@ -110,14 +127,11 @@ export function normalizeHierarchy(raw: unknown, ref: ArtefactRef) {
         throw new Error('Invalid hierarchy Code URN');
       const key = `${agency}:${codelistId}`;
       const versions = lists.get(key);
-      const exact = versions?.find((entry) => entry.version === version);
-      /** The hierarchy endpoint resolves wildcard versions to concrete references in children. */
-      const resolved =
-        exact ?? (version.includes('+') && versions?.length === 1 ? versions[0] : undefined);
+      const resolved = resolveVersion(versions, version);
       const path = parent === null ? String(index) : `${parent}.${index}`;
       rows.push({
         id: code,
-        name: resolved?.names.get(code) ?? null,
+        ...(resolved?.codes.get(code) ?? { name: null }),
         codelist_ref: `${key}(${version})`,
         node: path,
         parent,

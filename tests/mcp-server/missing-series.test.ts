@@ -16,7 +16,7 @@ const obs = (series_key: string, time_period = '2024') => ({
   status: null,
 });
 
-const keysOf = (page: ReturnType<typeof findMissingSeries>) =>
+const keysOf = (page: Awaited<ReturnType<typeof findMissingSeries>>) =>
   page?.listed.map((entry) => entry.series_key);
 
 /** Every requested combination in key order, the last position fastest. */
@@ -39,72 +39,85 @@ function seeded(seed: number): (below: number) => number {
 }
 
 describe('findMissingSeries', () => {
-  it('matches a brute-force expansion on every page of 600 small keys', () => {
-    const random = seeded(91);
-    let pages = 0;
-    for (let round = 0; round < 600; round++) {
-      const keyMembers = Array.from({ length: 1 + random(4) }, (_, position) =>
-        random(5) === 0
-          ? ['*']
-          : Array.from({ length: 1 + random(5) }, (_, index) => `${'ABCD'[position]}${index}`),
-      );
-      const requested = expand(keyMembers);
-      const concrete = (cell: string, code = 'X0') => cell.replaceAll('*', code);
-      const returnedCells = new Set(requested.filter(() => random(3) === 0));
-      const laterCells = new Set(requested.filter(() => random(4) === 0));
-      const returned = [
-        // Two series behind one `*` combination count once; a stray series counts for none.
-        ...[...returnedCells].flatMap((cell) => [obs(concrete(cell)), obs(concrete(cell, 'X1'))]),
-        obs('Z9.Z9.Z9.Z9'),
-      ];
-      const unfiltered = [
-        ...returned,
-        ...[...laterCells].flatMap((cell) => [
-          obs(concrete(cell), '1990'),
-          obs(concrete(cell), '1999'),
-        ]),
-      ];
-      const missing = requested.filter((cell) => !returnedCells.has(cell));
-      const entries = missing.map((series_key) =>
-        laterCells.has(series_key)
-          ? {
-              series_key,
-              reason: 'no_data_in_range',
-              available_range: { first: '1990', last: '1999' },
-            }
-          : { series_key, reason: 'no_data' },
-      );
+  // Replay the identical keys for each paging policy so failures identify the boundary.
+  const offsets = ['first', 'second', 'middle', 'end', 'past'] as const;
+  it.each([1, 3, 20, 1_000].flatMap((limit) => offsets.map((position) => ({ limit, position }))))(
+    'matches a brute-force expansion of 600 small keys ($position, limit $limit)',
+    async ({ limit, position }) => {
+      const random = seeded(91);
+      let pages = 0;
+      for (let round = 0; round < 600; round++) {
+        const keyMembers = Array.from({ length: 1 + random(4) }, (_, position) =>
+          random(5) === 0
+            ? ['*']
+            : Array.from({ length: 1 + random(5) }, (_, index) => `${'ABCD'[position]}${index}`),
+        );
+        const requested = expand(keyMembers);
+        const concrete = (cell: string, code = 'X0') => cell.replaceAll('*', code);
+        const returnedCells = new Set(requested.filter(() => random(3) === 0));
+        const laterCells = new Set(requested.filter(() => random(4) === 0));
+        const returned = [
+          // Two series behind one `*` combination count once; a stray series counts for none.
+          ...[...returnedCells].flatMap((cell) => [obs(concrete(cell)), obs(concrete(cell, 'X1'))]),
+          obs('Z9.Z9.Z9.Z9'),
+        ];
+        const unfiltered = [
+          ...returned,
+          ...[...laterCells].flatMap((cell) => [
+            obs(concrete(cell), '1990'),
+            obs(concrete(cell), '1999'),
+          ]),
+        ];
+        const missing = requested.filter((cell) => !returnedCells.has(cell));
+        const entries = missing.map((series_key) =>
+          laterCells.has(series_key)
+            ? {
+                series_key,
+                reason: 'no_data_in_range',
+                available_range: { first: '1990', last: '1999' },
+              }
+            : { series_key, reason: 'no_data' },
+        );
 
-      for (const limit of [1, 3, 20, 1_000]) {
-        for (const offset of [0, 1, Math.floor(missing.length / 2), missing.length, 5_000]) {
-          const page = findMissingSeries(keyMembers, returned, unfiltered, { limit, offset });
-          if (requested.length === 1 || missing.length === 0) {
-            expect(page).toBeUndefined();
-            continue;
-          }
-          pages++;
-          const end = offset + limit;
-          expect(page, JSON.stringify({ keyMembers, limit, offset })).toEqual({
-            count: missing.length,
-            listed: entries.slice(offset, end),
-            ...(end < missing.length ? { nextOffset: end } : {}),
-          });
+        const offset = {
+          first: 0,
+          second: 1,
+          middle: Math.floor(missing.length / 2),
+          end: missing.length,
+          past: 5_000,
+        }[position];
+        const page = await findMissingSeries(
+          keyMembers,
+          returned,
+          { limit, offset },
+          async () => unfiltered,
+        );
+        if (requested.length === 1 || missing.length === 0) {
+          expect(page).toBeUndefined();
+          continue;
         }
+        pages++;
+        const end = offset + limit;
+        expect(page, JSON.stringify({ keyMembers, limit, offset })).toEqual({
+          count: missing.length,
+          listed: entries.slice(offset, end),
+          ...(end < missing.length ? { nextOffset: end } : {}),
+        });
       }
-    }
-    expect(pages).toBeGreaterThan(5_000);
-  });
+      expect(pages).toBeGreaterThan(250);
+    },
+  );
 
-  it('spans every series behind one * combination in its range', () => {
-    const page = findMissingSeries(
+  it('spans every series behind one * combination in its range', async () => {
+    const page = await findMissingSeries(
       [['USA', 'VEN'], ['*'], ['M']],
       [obs('USA.PCPI.M', '2020-M01')],
-      [
+      { limit: 20, offset: 0 },
+      async () => [
         obs('VEN.PCPI.M', '2011-M01'),
         obs('VEN.PCPIE.M', '2016-M12'),
         obs('USA.PCPI.M', '2020-M01'),
       ],
-      { limit: 20, offset: 0 },
     );
 
     expect(page).toEqual({
@@ -119,7 +132,47 @@ describe('findMissingSeries', () => {
     });
   });
 
-  it('reads no more of the key for a page billions of combinations in than for the first', () => {
+  it('reads only the missing page, retains wildcards and ignores extra cross-products', async () => {
+    const keys: string[] = [];
+    const members = [['A', 'B', 'C'], ['X', 'Y'], ['*']];
+    const returned = [obs('A.X.M'), obs('C.Y.M')];
+    const read = async (key: string) => {
+      keys.push(key);
+      return [obs('B.Y.M', '2010'), obs('C.Y.M', '2013'), obs('B.X.A', '2001')];
+    };
+    const page = await findMissingSeries(members, returned, { limit: 2, offset: 2 }, read);
+    expect(keys).toEqual(['B+C.Y+X.*']);
+    expect(page).toEqual({
+      count: 4,
+      listed: [
+        {
+          series_key: 'B.Y.*',
+          reason: 'no_data_in_range',
+          available_range: { first: '2010', last: '2010' },
+        },
+        { series_key: 'C.X.*', reason: 'no_data' },
+      ],
+    });
+    expect(await findMissingSeries(members, returned, { limit: 1, offset: 4 }, read)).toEqual({
+      count: 4,
+      listed: [],
+    });
+    expect(keys).toHaveLength(1);
+  });
+
+  it('leaves the cause unknown if the history check failed', async () => {
+    const page = await findMissingSeries(
+      [['A', 'B']],
+      [obs('A')],
+      { limit: 1, offset: 0 },
+      async () => undefined,
+    );
+    expect(page?.listed).toEqual([{ series_key: 'B', reason: 'not_checked' }]);
+    expect(formatMissingSeries(page!.listed, 1, undefined).join('\n')).toContain('not_checked');
+    expect(formatMissingSeries(page!.listed, 1, undefined)[0]).not.toContain('error a query');
+  });
+
+  it('reads no more of the key for a page billions of combinations in than for the first', async () => {
     // 40^6 = 4,096,000,000 combinations, 5,000 of them returned in two blocks.
     let reads = 0;
     const counted = (members: string[]) =>
@@ -145,14 +198,14 @@ describe('findMissingSeries', () => {
     );
     const missingCount = radix ** positions - 5_000;
 
-    const readsAt = (offset: number) => {
+    const readsAt = async (offset: number) => {
       reads = 0;
-      const page = findMissingSeries(keyMembers, returned, returned, { limit, offset });
+      const page = await findMissingSeries(keyMembers, returned, { limit, offset });
       return { page, reads };
     };
-    const first = readsAt(0);
-    const deep = readsAt(2_000_000_000);
-    const last = readsAt(missingCount - limit);
+    const first = await readsAt(0);
+    const deep = await readsAt(2_000_000_000);
+    const last = await readsAt(missingCount - limit);
 
     // The first 2,500 combinations returned, so the list opens at the 2,501st.
     expect(keysOf(first.page)?.[0]).toBe(at(2_500));
@@ -169,7 +222,7 @@ describe('findMissingSeries', () => {
     }
   });
 
-  it('keeps positions past Number.MAX_SAFE_INTEGER exact', () => {
+  it('keeps positions past Number.MAX_SAFE_INTEGER exact', async () => {
     // 100 codes at each of 12 positions: a combination's place reads off in base 100.
     const keyMembers = Array.from({ length: 12 }, () =>
       Array.from({ length: 100 }, (_, index) => String(index).padStart(2, '0')),
@@ -179,7 +232,7 @@ describe('findMissingSeries', () => {
       obs('00.00.00.00.00.00.00.00.00.00.00.01'),
     ];
 
-    const page = findMissingSeries(keyMembers, returned, returned, {
+    const page = await findMissingSeries(keyMembers, returned, {
       limit: 2,
       offset: 9_007_199_254_740_991,
     });

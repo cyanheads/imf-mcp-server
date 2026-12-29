@@ -11,6 +11,7 @@ export interface Dataflow {
   description?: string;
   id: string;
   name: string;
+  nameIsFallback?: true;
   /**
    * SDMX URN of the DSD this dataflow references, e.g.
    * `"urn:sdmx:org.sdmx.infomodel.datastructure.DataStructure=IMF.STA:DSD_BOP(24.0+.0)"`.
@@ -33,6 +34,7 @@ export interface DataflowMiss {
 
 /** A single codelist entry: the machine code and human-readable name. */
 export interface CodelistEntry {
+  definition?: string;
   id: string;
   name: string;
   /** The display name is a code fallback because the IMF supplied no English name. */
@@ -60,6 +62,8 @@ export interface DataflowStructure {
   agencyId: string;
   /** Ids the structure declares in its attribute list, in order: what a data response carries by default. */
   attributeIds: string[];
+  /** The structure declares METHODOLOGY_NOTES on COUNTRY alone. */
+  countryMethodologyNotes?: true;
   dataflowId: string;
   /** Ids of the metadata attributes it attaches to the dataset as a whole, sent only when a request names them. */
   datasetAttributeIds: string[];
@@ -83,6 +87,8 @@ export interface DataflowStructure {
 
 /** A decoded observation row. */
 export interface Observation {
+  /** Populated measures after the first, as published, keyed by measure ID. */
+  additional_measures?: Record<string, string>;
   /**
    * The observation's own reference (base) period, exactly as published (`2010A`,
    * `2010M1`). Present only when the observation carries one; never filled in
@@ -92,6 +98,8 @@ export interface Observation {
   /** Dot-separated dimension codes for this series, e.g. "USA.NGDP_RPCH.A". */
   series_key: string;
   status: string | null;
+  /** Verbatim nonnumeric first measure. Mutually exclusive with a numeric value. */
+  text_value?: string;
   time_period: string;
   value: number | null;
 }
@@ -102,7 +110,8 @@ export interface Observation {
  * bring back. `reference_period` is read from the series row alone and is
  * deliberately not one of them.
  */
-export type GroupedSeriesAttribute = 'decimals' | 'scale' | 'unit' | WeoGroupAttribute;
+export type GroupedSeriesAttribute =
+  'decimals' | 'scale' | 'unit' | 'country_methodology_notes' | WeoGroupAttribute;
 
 /** Attributes carried per-series (unit, scale, decimals, reference period). */
 export interface SeriesAttributes extends Partial<WeoSeriesAttributes> {
@@ -115,8 +124,7 @@ export interface SeriesAttributes extends Partial<WeoSeriesAttributes> {
   reference_period?: string;
   /**
    * Power of ten the IMF publishes the series in, as the upstream code (`"9"`
-   * billions, `"0"` units). Observation values already arrive in base units, so
-   * it is never applied to them.
+   * billions, `"0"` units). Decoded observation values are in base units.
    */
   scale: string | null;
   unit: string | null;
@@ -134,6 +142,8 @@ export interface ReleaseMetadata {
 
 /** Result of a data query, pre-spill. */
 export interface DataQueryResult extends ReleaseMetadata {
+  /** English notes indexed by country before local period selection. */
+  countryMethodologyNotes?: Record<string, string | null>;
   dataflowId: string;
   endPeriod?: string;
   key: string;
@@ -215,7 +225,7 @@ export interface SdmxSeries {
   /** Positional against `SdmxStructure.attributes.series`; coded cells arrive as JSON numbers. */
   attributes?: Array<string | number | null>;
   /**
-   * The value cell first, then one cell per `SdmxStructure.attributes.observation`
+   * All declared measures first, then one cell per `SdmxStructure.attributes.observation`
    * entry; coded attribute cells arrive as JSON numbers (`["7.45", null, 0, "T"]`).
    */
   observations?: Record<string, Array<string | number | null>>;
@@ -239,6 +249,7 @@ export interface SdmxStructure {
     series?: Array<SdmxDimensionDef>;
     observation?: Array<SdmxDimensionDef>;
   };
+  measures?: { observation?: Array<{ id: string }> };
 }
 
 export interface SdmxDimensionDef {
@@ -300,14 +311,14 @@ export interface AvailabilityResult {
 }
 
 /**
- * Uncapped dataflow-wide coverage from the SDMX 2.1 availability constraint.
+ * Uncapped coverage for a key or a whole flow from the SDMX 2.1 availability constraint.
  * Kept separate from AvailabilityResult so no_data recovery retains its
  * deliberately bounded 20-code diagnostic payload.
  */
 export interface DataflowAvailabilityResult {
   /** Every code reported for each dimension, without a presentation cap. */
   available_codes: Record<string, string[]>;
-  /** Total series published by the dataflow. */
+  /** Total series in the requested scope. */
   series_count: number;
   /** Last day with data in any series, inclusive — read as on AvailabilityResult. */
   time_period_end: string | null;
@@ -378,6 +389,7 @@ export interface SdmxStructureResponse {
       codes?: Array<{
         id: string;
         names?: Record<string, string>;
+        descriptions?: Record<string, string>;
       }>;
     }>;
     /**

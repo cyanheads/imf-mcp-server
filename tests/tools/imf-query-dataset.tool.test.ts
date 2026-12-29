@@ -254,6 +254,7 @@ describe('imfQueryDataset', () => {
       undefined,
       false,
       MOCK_STRUCTURE,
+      false,
     );
   });
 
@@ -490,7 +491,7 @@ describe('imfQueryDataset', () => {
       ...MOCK_QUERY_RESULT,
       observations: [
         ...MOCK_OBSERVATIONS,
-        { series_key: 'USA.NGDP_RPCH.A', time_period: '2023-W07', value: 1, status: null },
+        { series_key: 'USA.NGDP_RPCH.A', time_period: '2023-X07', value: 1, status: null },
       ],
     });
     const registerTable = vi.fn().mockResolvedValue({
@@ -522,7 +523,7 @@ describe('imfQueryDataset', () => {
       expect(channel.indexOf('imf_dataframe_describe')).toBeLessThan(
         channel.indexOf('imf_dataframe_query'),
       );
-      expect(channel).toContain('2023-W07');
+      expect(channel).toContain('2023-X07');
       expect(channel).toContain('unfiltered');
     }
   });
@@ -580,7 +581,7 @@ describe('imfQueryDataset', () => {
       })),
     )
       .flat()
-      .concat({ series_key: series[0]!, time_period: '2000-W07', value: 1, status: null });
+      .concat({ series_key: series[0]!, time_period: '2000-X07', value: 1, status: null });
     mockSvc.fetchData.mockResolvedValue({
       ...MOCK_QUERY_RESULT,
       key: 'USA+GBR+DEU.NGDP_RPCH.A',
@@ -608,8 +609,8 @@ describe('imfQueryDataset', () => {
     expect(shown).toEqual(observations);
     expect(structured.series_metadata?.map((entry) => entry.series_key)).toEqual(series);
     expect(text).toContain('**Staged:** false | **Truncated:** false');
-    expect(text).toContain('2000-W07');
-    expect(structured.notice).toContain('2000-W07');
+    expect(text).toContain('2000-X07');
+    expect(structured.notice).toContain('2000-X07');
     expect(text).toContain(structured.notice);
   });
 
@@ -624,7 +625,7 @@ describe('imfQueryDataset', () => {
       })),
     )
       .flat()
-      .concat({ series_key: series[0]!, time_period: '2000-W07', value: 1, status: null });
+      .concat({ series_key: series[0]!, time_period: '2000-X07', value: 1, status: null });
     mockSvc.fetchData.mockResolvedValue({
       ...MOCK_QUERY_RESULT,
       observations,
@@ -645,7 +646,7 @@ describe('imfQueryDataset', () => {
     expect(structured.key).toBe('USA+GBR+DEU.NGDP_RPCH.A');
     expect(structured.truncated).toBe(false);
     // Both texts in the one notice slot, on both channels.
-    expect(structured.notice).toContain('2000-W07');
+    expect(structured.notice).toContain('2000-X07');
     expect(structured.notice).toContain('position 1 (COUNTRY)');
     expect(structured.notice).toContain('position 2 (INDICATOR)');
     expect(structured.notice).toContain('position 3 (FREQUENCY)');
@@ -1873,12 +1874,50 @@ describe('imfQueryDataset', () => {
     }
   });
 
+  it('#98 applies overlap to weeks in either direction across New Year', async () => {
+    const weeks = ['2025-W52', '2026-W01', '2026-W02'];
+    await expect(periodsReturned(weeks, { end_period: '2025' })).resolves.toEqual([
+      '2025-W52',
+      '2026-W01',
+    ]);
+    await expect(periodsReturned(weeks, { start_period: '2026' })).resolves.toEqual([
+      '2026-W01',
+      '2026-W02',
+    ]);
+    await expect(
+      periodsReturned(['2024', '2025', '2026', '2027'], {
+        start_period: '2026-W01',
+        end_period: '2026-W01',
+      }),
+    ).resolves.toEqual(['2025', '2026']);
+  });
+
+  it.each(['start_period', 'end_period'])(
+    '#98 refuses nonexistent weeks in %s before fetching',
+    async (field) => {
+      for (const label of ['2026-W00', '2025-W53', '2026-W54']) {
+        const call = await runToolContract(imfQueryDataset, {
+          dataflow_id: 'WEO',
+          key: 'USA.NGDP_RPCH.A',
+          [field]: label,
+        });
+        expect(contractError(call).data).toMatchObject({
+          reason: 'invalid_period_format',
+          field,
+          value: label,
+        });
+        expect(JSON.stringify(call.content)).toContain('YYYY-Wnn');
+      }
+      expect(mockSvc.findDataflow).not.toHaveBeenCalled();
+    },
+  );
+
   it('#21 keeps observation labels it cannot parse rather than filtering them out', async () => {
     // A shape the portal does not emit today. Dropping the row would lose data
     // over a label the parser simply does not know.
     await expect(
-      periodsReturned(['2023-W07', '2023-M06', '2024-M01'], { end_period: '2023' }),
-    ).resolves.toEqual(['2023-W07', '2023-M06']);
+      periodsReturned(['2023-X07', '2023-M06', '2024-M01'], { end_period: '2023' }),
+    ).resolves.toEqual(['2023-X07', '2023-M06']);
   });
 
   /** Run the full tool envelope over the given labels, as a client receives it. */
@@ -1904,15 +1943,15 @@ describe('imfQueryDataset', () => {
   };
 
   it('#21 discloses that an unparsed label was returned outside the requested range', async () => {
-    const { notice, text } = await contractWith(['2023-W07', '2023-M06'], { end_period: '2023' });
+    const { notice, text } = await contractWith(['2023-X07', '2023-M06'], { end_period: '2023' });
 
     // Silence here is what let a coarse bound quietly drop a year — the caller
     // must be able to see the range did not apply to these rows.
-    expect(notice).toContain('2023-W07');
+    expect(notice).toContain('2023-X07');
     expect(notice).toContain('1 observation(s)');
     expect(notice).toContain('unfiltered');
     // And it has to reach content[], not only structuredContent.
-    expect(text).toContain('2023-W07');
+    expect(text).toContain('2023-X07');
   });
 
   it('#21 stays quiet when every label parsed', async () => {
@@ -1922,7 +1961,7 @@ describe('imfQueryDataset', () => {
 
   it('#21 stays quiet about unparsed labels when no bound was requested', async () => {
     // Nothing was filtered, so there is no unapplied range to disclose.
-    const { notice } = await contractWith(['2023-W07', '2023-M06'], {});
+    const { notice } = await contractWith(['2023-X07', '2023-M06'], {});
     expect(notice).toBeUndefined();
   });
 
@@ -2139,6 +2178,7 @@ describe('imfQueryDataset', () => {
       undefined,
       false,
       MOCK_STRUCTURE,
+      false,
     );
     expect(result.key).toBe('*.NGDP_RPCH.A');
   });
@@ -2218,14 +2258,17 @@ describe('imfQueryDataset', () => {
     expect(err.message).toContain('INDICATOR: 2 of 46 codes with data shown (BCA, BCA_NGDPD)');
   });
 
-  it('#26 carries the same cap disclosure into the recovery hint', async () => {
+  it('#26 #101 discloses the cap once and points recovery at the same scope', async () => {
     const err = await noDataWith({
       COUNTRY: { count: 210, codes: ['ABW', 'AFG'] },
       FREQUENCY: { count: 1, codes: ['A'] },
     });
 
-    expect(recoveryHint(err)).toContain('COUNTRY: 2 of 210 codes with data shown');
-    expect(recoveryHint(err)).toContain('FREQUENCY: A');
+    expect(err.message).toContain('COUNTRY: 2 of 210 codes with data shown');
+    expect(err.message).toContain('FREQUENCY: A');
+    expect(recoveryHint(err)).not.toMatch(/COUNTRY:|FREQUENCY:/);
+    expect(recoveryHint(err)).toContain('USA.*.*');
+    expect(recoveryHint(err)).toContain('available_only=true');
   });
 
   // -------------------------------------------------------------------------
@@ -2557,7 +2600,9 @@ describe('imfQueryDataset', () => {
     );
 
     expect(err.message).toContain('COUNTRY: 3 of 165 codes with data shown (USA, GBR, DEU)');
-    expect(recoveryHint(err)).toContain('USA');
+    expect(recoveryHint(err)).not.toContain('USA');
+    expect(recoveryHint(err)).toContain('imf_get_database');
+    expect(recoveryHint(err)).toContain('available_only=true');
   });
 
   it('#31 asks the dataflow-wide constraint only when the code probe came back empty', async () => {
@@ -2753,6 +2798,89 @@ describe('imfQueryDataset', () => {
 
     beforeEach(() => {
       mockSvc.fetchDataflowStructure.mockResolvedValue(WEO_CODED_STRUCTURE);
+    });
+
+    it('#100 suggests only listed IMF counterparts and keeps listed aliases valid', async () => {
+      const aliases = [
+        ['wld', 'G001'],
+        ['World', 'G001'],
+        ['EMU', 'G163'],
+        ['ea', 'G163'],
+        ['EU', 'G998'],
+        ['euu', 'G998'],
+        ['g7', 'G119'],
+        ['G20', 'G120'],
+        ['XKX', 'KOS'],
+        ['xK', 'KOS'],
+        ['PSE', 'WBG'],
+        ['ps', 'WBG'],
+      ] as const;
+      const setCountries = (ids: string) =>
+        mockSvc.fetchDataflowStructure.mockResolvedValue({
+          ...WEO_CODED_STRUCTURE,
+          dimensions: [
+            {
+              ...WEO_CODED_STRUCTURE.dimensions[0],
+              codelist: ids.split(' ').map((id) => ({ id, name: id })),
+            },
+            ...WEO_CODED_STRUCTURE.dimensions.slice(1),
+          ],
+        });
+      setCountries('G001 G163 EUR G998 G119 G200 G120 KOS WBG PSX');
+      const response = await query(`${aliases.map(([code]) => code).join('+')}+eur.NGDP_RPCH.A`);
+      expect(contractError(response).data).toMatchObject({
+        reason: 'invalid_key_code',
+        invalidCodes: aliases.map(([code, target]) => ({ code, suggestions: [target] })),
+      });
+      for (const [code, target] of aliases) {
+        expect(contentText(response)).toContain(
+          `'\`${code}\`' — nearest COUNTRY codes: \`${target}\``,
+        );
+      }
+      setCountries('PS XK EUR G200');
+      expect(contractError(await query('ps+xk+PSE+EU+G20.NGDP_RPCH.A')).data).toMatchObject({
+        invalidCodes: [
+          { code: 'PSE', suggestions: ['PS'] },
+          { code: 'EU', suggestions: ['EUR'] },
+          { code: 'G20', suggestions: ['G200'] },
+        ],
+      });
+      expect(fetchedKeys()).toEqual([]);
+    });
+
+    it('#101 renders the normalized wildcard key, scope, coverage and dates once', async () => {
+      mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, observations: [] });
+      mockSvc.fetchAvailabilityConstraint.mockResolvedValue({
+        series_count: 20,
+        available_codes: { INDICATOR: { count: 25, codes: ['NGDPD', 'NGDP'] } },
+        time_period_start: '1980-01-01',
+        time_period_end: '2031-12-31',
+      });
+      const response = await query(' usa . * .a');
+      const text = contentText(response);
+      expect(contractError(response).data).toMatchObject({
+        reason: 'no_data',
+        key: 'USA.*.A',
+        recovery: { hint: expect.stringContaining('USA.*.*') },
+      });
+      for (const literal of [
+        '`USA.*.A`',
+        '`USA.*.*`',
+        '2 of 25 codes with data shown',
+        '1980-01-01',
+        '2031-12-31',
+      ]) {
+        expect(text.split(literal)).toHaveLength(2);
+      }
+      expect(text).not.toContain('\\*');
+      mockSvc.fetchData.mockResolvedValue(MOCK_QUERY_RESULT);
+      const range = await query('usa.*.a', { end_period: '1950' });
+      expect(contractError(range).data).toMatchObject({
+        reason: 'no_data_in_range',
+        key: 'USA.*.A',
+      });
+      expect(contentText(range).split('`USA.*.A`')).toHaveLength(2);
+      expect(contentText(range)).not.toContain('\\*');
     });
 
     it('sends an existing position list to the data endpoint as one key', async () => {
@@ -3083,6 +3211,7 @@ describe('imfQueryDataset', () => {
         undefined,
         false,
         expect.objectContaining({ dataflowId: 'WEO' }),
+        false,
       );
       expect(structured).toMatchObject({ dataflow_id: 'WEO', key: 'USA.NGDP_RPCH.A' });
       expect(contentText(response)).toContain('## IMF Data: WEO — `USA.NGDP_RPCH.A`');
@@ -3476,8 +3605,9 @@ describe('imfQueryDataset', () => {
     ].map((value) => ({ value, status: null }));
 
     let canvas: DataCanvas;
+    let canvasId: string;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       const provider = new DuckdbProvider({
         defaultRowLimit: 10_000,
         exportRootPath: '.canvas-exports',
@@ -3493,6 +3623,8 @@ describe('imfQueryDataset', () => {
           ttlMs: 60_000,
         }),
       );
+      // Load the native binding in fixture setup, outside the staged-value assertions.
+      ({ canvasId } = await canvas.acquire(undefined, createMockContext({ tenantId: 'test' })));
       (getCanvas as ReturnType<typeof vi.fn>).mockReturnValue(canvas);
     });
 
@@ -3505,7 +3637,7 @@ describe('imfQueryDataset', () => {
       serveErRows(rows);
       const response = await runToolContract(
         imfQueryDataset,
-        { dataflow_id: 'ER', key: GTM, output_mode: 'canvas' },
+        { dataflow_id: 'ER', key: GTM, output_mode: 'canvas', canvas_id: canvasId },
         { context: { tenantId: 'test' } },
       );
       const structured = response.structuredContent as {
@@ -3966,6 +4098,19 @@ describe('imfQueryDataset', () => {
       }
     });
 
+    it('#102 forwards N with just a start and preserves it on padding recovery', async () => {
+      serveRows(CPI_FORWARDED_N1, CPI_TAIL);
+      const response = await runToolContract(imfQueryDataset, {
+        dataflow_id: 'CPI',
+        key: 'USA+JAM+SLB.CPI._T.IX.M',
+        start_period: '2026-M03',
+        last_n_observations: 1,
+      });
+      expect(forwardedN()).toEqual([1, undefined]);
+      expect(mockSvc.fetchData.mock.calls.map((args) => args[4])).toEqual(['2026-M03', '2026-M03']);
+      expect(periods(response)).toEqual(['SLB 2026-M03', 'JAM 2026-M07', 'USA 2026-M08']);
+    });
+
     it('never forwards N with end_period, and selects the last N inside the window', async () => {
       serveRows(WEO_TAIL);
 
@@ -4026,7 +4171,7 @@ describe('imfQueryDataset', () => {
     });
 
     it('reports no_data_in_range with the same range as without N', async () => {
-      serveRows(WEO_TAIL, WEO_TAIL);
+      serveRows([], WEO_TAIL, [], WEO_TAIL);
       const input = { dataflow_id: 'WEO', key: 'USA.NGDP_RPCH.A', end_period: '2010' };
 
       const withN = contractError(
@@ -4034,7 +4179,13 @@ describe('imfQueryDataset', () => {
       );
       const without = contractError(await runToolContract(imfQueryDataset, input));
 
-      expect(forwardedN()).toEqual([undefined, undefined]);
+      expect(forwardedN()).toEqual([undefined, undefined, undefined, undefined]);
+      expect(mockSvc.fetchData.mock.calls.map((args) => args[5])).toEqual([
+        '2010',
+        undefined,
+        '2010',
+        undefined,
+      ]);
       expect(withN.data).toMatchObject({
         reason: 'no_data_in_range',
         available_range: { first: '2018', last: '2031' },
@@ -4380,6 +4531,89 @@ describe('imfQueryDataset', () => {
       ]);
       expect(structured.missing_series_count).toBe(1);
       expect(text.split('\n')).toContain('| ASM.NGDP_RPCH.A | no_data | — |');
+    });
+
+    it('#102 restricts history to the missing page with no period or latest-N selection', async () => {
+      const key = 'USA+VEN+CAN+JPN.PCPI.M';
+      mockSvc.fetchData
+        .mockResolvedValueOnce({
+          ...MOCK_QUERY_RESULT,
+          observations: [obs('USA.PCPI.M', '2025-M01')],
+        })
+        .mockResolvedValueOnce({
+          ...MOCK_QUERY_RESULT,
+          observations: [obs('CAN.PCPI.M', '2002-M03')],
+        });
+      const { structured } = await call({
+        key,
+        start_period: '2025',
+        last_n_observations: 1,
+        missing_series_limit: 1,
+        missing_series_offset: 1,
+      });
+      expect(
+        mockSvc.fetchData.mock.calls.map((args) => [args[3], args[4], args[5], args[8]]),
+      ).toEqual([
+        [key, '2025', undefined, 1],
+        ['CAN.PCPI.M', undefined, undefined, undefined],
+      ]);
+      expect(structured.missing_series).toEqual([
+        {
+          series_key: 'CAN.PCPI.M',
+          reason: 'no_data_in_range',
+          available_range: { first: '2002-M03', last: '2002-M03' },
+        },
+      ]);
+    });
+
+    it('#102 discloses failed history without losing selected rows or guessing a reason', async () => {
+      mockSvc.fetchData
+        .mockResolvedValueOnce({
+          ...MOCK_QUERY_RESULT,
+          observations: [obs('USA.PCPI.M', '2025-M01')],
+        })
+        .mockRejectedValueOnce(
+          new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Unavailable', {
+            reason: 'data_unavailable',
+          }),
+        );
+      const { structured, text } = await call({ key: 'USA+CAN.PCPI.M', start_period: '2025' });
+      expect(structured).toMatchObject({
+        observations: [obs('USA.PCPI.M', '2025-M01')],
+        notice: expect.stringContaining('not_checked'),
+        missing_series_count: 1,
+      });
+      expect(structured.missing_series).toEqual([
+        { series_key: 'CAN.PCPI.M', reason: 'not_checked' },
+      ]);
+      expect(text).toContain('| CAN.PCPI.M | not_checked | — |');
+      expect(text).toContain('Retry the page');
+    });
+
+    it('#102 propagates cancellation and failures that leave the whole result unknown', async () => {
+      for (const first of [
+        [],
+        [obs('USA.PCPI.M', '2024-M12')],
+        [obs('USA.PCPI.M', '2025-M01', null)],
+      ]) {
+        mockSvc.fetchData
+          .mockResolvedValueOnce({ ...MOCK_QUERY_RESULT, observations: first })
+          .mockRejectedValueOnce(
+            new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Unavailable', {
+              reason: 'data_unavailable',
+            }),
+          );
+        const { response } = await call({ key: 'USA.PCPI.M', start_period: '2025' });
+        expect(contractError(response).data?.reason).toBe('data_unavailable');
+      }
+      mockSvc.fetchData
+        .mockResolvedValueOnce({
+          ...MOCK_QUERY_RESULT,
+          observations: [obs('USA.PCPI.M', '2025-M01')],
+        })
+        .mockRejectedValueOnce(new McpError(JsonRpcErrorCode.RequestCancelled, 'Cancelled'));
+      const { response } = await call({ key: 'USA+CAN.PCPI.M', start_period: '2025' });
+      expect(contractError(response).code).toBe(JsonRpcErrorCode.RequestCancelled);
     });
 
     it('names a series whose data lies outside the window as no_data_in_range, with its span', async () => {
@@ -5685,7 +5919,7 @@ describe('imfQueryDataset', () => {
         ...fixture(210, 4, 'period', 'INDICATOR_WITH_A_LONG_IDENTIFIER'),
         {
           series_key: 'C0000.INDICATOR_WITH_A_LONG_IDENTIFIER.A',
-          time_period: '2023-W07',
+          time_period: '2023-X07',
           value: 999.123456,
           status: null,
         },
@@ -5706,7 +5940,7 @@ describe('imfQueryDataset', () => {
       expect(structured.observations).toEqual(observations.slice(0, 20));
       expect(structured.retrieval_guidance).toContain('imf_dataframe_describe');
       expect(structured.retrieval_guidance).toContain(distinctQuery(structured.table_name));
-      expect(structured.notice).toContain('2023-W07');
+      expect(structured.notice).toContain('2023-X07');
       expect(text).toContain(structured.retrieval_guidance);
       expect(text).toContain(structured.notice);
       expect(attributeTable(text)?.heading).toContain('20 of 210 series shown');
@@ -6634,12 +6868,12 @@ describe('imfQueryDataset', () => {
             reason: 'rate_limited',
             retryable: true,
             status: 429,
-            retryAfter: '2',
+            retryAfter: 2,
             retryAttempts: 4,
           },
         ),
         code: JsonRpcErrorCode.RateLimited,
-        extra: { retryAfter: '2', status: 429 },
+        extra: { retryAfter: 2, status: 429 },
       },
     ];
 
@@ -6747,7 +6981,7 @@ describe('imfQueryDataset', () => {
       ).toEqual(['2031']);
     });
 
-    it('states the inclusive range in the no_data message, its recovery hint, and data', async () => {
+    it('states the inclusive range in the no_data message and data, once per surface', async () => {
       mockSvc.fetchData.mockResolvedValue({ ...MOCK_QUERY_RESULT, observations: [] });
       mockSvc.fetchAvailabilityConstraint.mockResolvedValue({
         series_count: 8200,
@@ -6762,7 +6996,9 @@ describe('imfQueryDataset', () => {
       const range = 'Available time range: 1980-01-01 – 2031-12-31.';
       expect(err.data?.reason).toBe('no_data');
       expect(err.message).toContain(range);
-      expect(recoveryHint(err)).toContain(range);
+      expect(recoveryHint(err)).not.toContain('1980-01-01');
+      expect(recoveryHint(err)).not.toContain('2031-12-31');
+      expect(recoveryHint(err)).toContain('USA.*.*');
       expect(err.data?.availability).toMatchObject({
         time_period_start: '1980-01-01',
         time_period_end: '2031-12-31',

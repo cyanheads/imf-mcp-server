@@ -32,6 +32,10 @@ const LAST_DAY = 31;
 /** Milliseconds in one UTC day, which has no daylight-saving shift. */
 const DAY_MS = 86_400_000;
 
+function utcKey(day: Date): number {
+  return dateKey(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate());
+}
+
 /**
  * A `YYYY-MM-DD` label as UTC midnight of that day, or null when the label has
  * another shape or names no calendar day (`2023-02-30`).
@@ -70,6 +74,7 @@ function isoDay(date: Date): string {
  *   Quarterly:    `YYYY-QN`      → the quarter's three months
  *   Monthly:      `YYYY-MM`      → that month (input format)
  *   Monthly:      `YYYY-MNN`     → that month (upstream format, e.g. `1956-M01`)
+ *   Weekly:       `YYYY-Wnn`     → ISO Monday through Sunday, possibly across years
  *   Daily:        `YYYY-MM-DD`   → that day (IRFCL, CCI)
  *
  * Returns null for anything else; callers decide whether null is fatal (input
@@ -96,10 +101,20 @@ export function periodSpan(period: string): PeriodSpan | null {
     return { lo: dateKey(year, quarter * 3 - 2, 1), hi: dateKey(year, quarter * 3, LAST_DAY) };
   }
 
+  const weekly = /^(\d{4})-W(\d{2})$/.exec(period);
+  if (weekly) {
+    // Week 1 contains January 4. The Thursday determines which ISO year owns a week.
+    const jan4 = new Date(`${weekly[1]}-01-04T00:00:00Z`);
+    const daysSinceMonday = (jan4.getUTCDay() + 6) % 7;
+    const monday = jan4.getTime() + ((Number(weekly[2]) - 1) * 7 - daysSinceMonday) * DAY_MS;
+    if (new Date(monday + 3 * DAY_MS).getUTCFullYear() !== jan4.getUTCFullYear()) return null;
+    return { lo: utcKey(new Date(monday)), hi: utcKey(new Date(monday + 6 * DAY_MS)) };
+  }
+
   // A daily-shaped label naming no calendar day matches none of the shapes below.
   const day = calendarDay(period);
   if (day) {
-    const key = dateKey(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate());
+    const key = utcKey(day);
     return { lo: key, hi: key };
   }
 
@@ -113,6 +128,29 @@ export function periodSpan(period: string): PeriodSpan | null {
   }
 
   return null;
+}
+
+/**
+ * The portal requires containment. Retain each whole calendar year touched by
+ * the bounds, plus six days either side for weeks straddling New Year. Local
+ * overlap decides which rows survive. Leave an unrepresentable edge open.
+ */
+export function portalTimeFilter(
+  start: string | undefined,
+  end: string | undefined,
+): string | undefined {
+  const first = start && periodSpan(start);
+  const last = end && periodSpan(end);
+  const bounds: string[] = [];
+  if (first) {
+    const year = Math.floor(first.lo / 10_000) - 1;
+    if (year >= 1) bounds.push(`ge:${String(year).padStart(4, '0')}-12-26`);
+  }
+  if (last) {
+    const year = Math.floor(last.hi / 10_000) + 1;
+    if (year <= 9999) bounds.push(`le:${String(year).padStart(4, '0')}-01-06`);
+  }
+  return bounds.length ? bounds.join('+') : undefined;
 }
 
 /**

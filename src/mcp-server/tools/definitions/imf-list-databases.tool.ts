@@ -12,6 +12,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { areLimitsClamped } from '@/config/server-config.js';
 import { createFilterMatcher } from '@/mcp-server/codelist-page.js';
 import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
+import { searchIndicators } from '@/mcp-server/indicator-search.js';
 import {
   blankAsUnset,
   blankAsUnsetBoolean,
@@ -61,8 +62,11 @@ export const imfListDatabases = tool('imf_list_databases', {
   input: z.object({
     filter: blankAsUnset(z.string().trim().min(1).optional()).describe(
       'Optional words to filter results by, split on spaces and commas. A dataflow matches when every word ' +
-        'appears, case-insensitively, somewhere in its ID, name, or full description. ' +
+        'appears somewhere in its ID, name, or full description. Searches ignore case, accents, quote style and, in prose, dashes between letters. ' +
         'Example: "exchange rate" returns ER and related dataflows; "WEO outlook" returns WEO and the regional outlooks built on it.',
+    ),
+    indicator_filter: blankAsUnset(z.string().trim().min(1).optional()).describe(
+      'Search published indicator IDs and names using codelist_filter matching, e.g. "unemployment". Combines with filter and include_vintages before paging. Searches INDICATOR, or SERIES (SDG), STO (NA_MAIN), QUESTION (CSR), PRODUCTION_INDEX (PI) and SUB_TYPE (FFS). Use filter for flows without these dimensions, such as CPI.',
     ),
     include_vintages: blankAsUnsetBoolean(z.boolean().default(false)).describe(
       'Include vintage (historical snapshot) dataflows such as WEO_2025_OCT_VINTAGE. ' +
@@ -87,6 +91,35 @@ export const imfListDatabases = tool('imf_list_databases', {
             agency_id: z.string().describe('Agency that publishes this dataflow, e.g. IMF.RES.'),
             version: z.string().describe('Dataflow version, e.g. 9.0.0.'),
             name: z.string().describe('Human-readable dataflow name.'),
+            indicator_dimension: z
+              .string()
+              .optional()
+              .describe('Matching dimension ID for imf_get_database.'),
+            indicator_verified: z
+              .boolean()
+              .optional()
+              .describe(
+                'True for confirmed publication. False means coverage is unavailable and the preview contains unverified codelist matches.',
+              ),
+            indicator_match_count: z
+              .number()
+              .optional()
+              .describe(
+                'Published matching codes before the preview. Omitted for unverified matches.',
+              ),
+            indicator_matches: z
+              .array(
+                z
+                  .object({
+                    id: z.string().describe('Indicator code.'),
+                    name: z.string().describe('Indicator label or code when unnamed.'),
+                  })
+                  .describe('One matching code.'),
+              )
+              .optional()
+              .describe(
+                'First five matching indicators in availability order, or codelist order when unverified.',
+              ),
             description: z
               .string()
               .optional()
@@ -103,13 +136,21 @@ export const imfListDatabases = tool('imf_list_databases', {
     total_count: z
       .number()
       .describe(
-        'Dataflows matching filter and include_vintages, before limit and offset are applied. ' +
+        'Dataflows matching the filters and include_vintages, including unverified candidates, before limit and offset are applied. ' +
           'Exceeds returned_count when more pages remain.',
       ),
     returned_count: z.number().describe('Dataflows in this page — the length of dataflows.'),
     offset: z.number().describe('Number of matching dataflows skipped before this page.'),
   }),
   errors: [
+    {
+      reason: 'indicator_index_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Some indicator metadata is unavailable and no match could be established',
+      retryable: true,
+      thrownBy: 'service',
+      recovery: 'Retry in a few moments or search catalog descriptions with filter alone.',
+    },
     {
       reason: 'dataflow_list_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -127,8 +168,7 @@ export const imfListDatabases = tool('imf_list_databases', {
       .string()
       .optional()
       .describe(
-        'Populated when the filter matches nothing, or when matches remain beyond this page — ' +
-          'explains why and names the next offset to request.',
+        'Indicator continuation and any unknown coverage, or guidance when no matches are returned or another page is available.',
       ),
     truncated: z
       .boolean()
@@ -153,7 +193,8 @@ export const imfListDatabases = tool('imf_list_databases', {
   async handler(input, ctx) {
     const svc = getImfSdmxService();
     /** Keep the cached catalog order for dataflow variant resolution. */
-    let dataflows = (await svc.fetchDataflows(ctx)).toSorted(
+    const catalog = await svc.fetchDataflows(ctx);
+    let dataflows = catalog.toSorted(
       (a, b) =>
         a.id.localeCompare(b.id, 'en') ||
         a.agencyId.localeCompare(b.agencyId, 'en') ||
@@ -170,9 +211,14 @@ export const imfListDatabases = tool('imf_list_databases', {
 
     if (input.filter) {
       const matchesFilter = createFilterMatcher(input.filter);
-      dataflows = dataflows.filter((df) => matchesFilter([df.id, df.name, df.description]));
+      dataflows = dataflows.filter(matchesFilter);
     }
 
+    const search =
+      input.indicator_filter && dataflows.length
+        ? await searchIndicators(svc, catalog, dataflows, input.indicator_filter, ctx)
+        : undefined;
+    if (search) dataflows = dataflows.filter((flow) => search.matched.has(flow));
     const totalCount = dataflows.length;
     const limit = applyCountCap(input.limit, MAX_LIMIT, 'limit', ctx);
     const page = dataflows.slice(input.offset, input.offset + limit);
@@ -191,10 +237,12 @@ export const imfListDatabases = tool('imf_list_databases', {
       agency_id: df.agencyId,
       version: df.version,
       name: df.name,
+      ...search?.matched.get(df),
       ...(df.description ? { description: previewDescription(df.description) } : {}),
     }));
 
-    if (input.filter && totalCount === 0) {
+    const indicatorNotice = search ? ` ${search.notice}` : '';
+    if (!search && input.filter && totalCount === 0) {
       const browseAll = input.include_vintages
         ? `browse all ${totalBeforeFilter} dataflows, historical snapshot entries included.`
         : `browse all ${totalBeforeFilter} non-vintage dataflows. Set include_vintages=true to include historical snapshot entries.`;
@@ -203,7 +251,7 @@ export const imfListDatabases = tool('imf_list_databases', {
       );
     } else if (totalCount > 0 && input.offset >= totalCount) {
       ctx.enrich.notice(
-        `offset ${input.offset} is past the end of ${totalCount} matching dataflow(s) — request a smaller offset to see them.`,
+        `offset ${input.offset} is past the end of ${totalCount} matching dataflow(s) — request a smaller offset to see them.${indicatorNotice}`,
       );
     } else if (input.offset + page.length < totalCount) {
       // A page that does not say it is one reads as the whole catalog. Only
@@ -217,8 +265,10 @@ export const imfListDatabases = tool('imf_list_databases', {
       ctx.enrich.truncated({
         shown: page.length,
         cap: limit,
-        guidance: `${capClause}Showing ${input.offset + 1}–${input.offset + page.length} of ${totalCount} matching dataflows. Call again with offset=${input.offset + page.length} for the next page,${raiseLimit} or narrow with filter.`,
+        guidance: `${capClause}Showing ${input.offset + 1}–${input.offset + page.length} of ${totalCount} matching dataflows. Call again with offset=${input.offset + page.length} for the next page,${raiseLimit} or narrow with filter.${indicatorNotice}`,
       });
+    } else if (search) {
+      ctx.enrich.notice(search.notice);
     }
 
     return {
@@ -241,6 +291,12 @@ export const imfListDatabases = tool('imf_list_databases', {
       lines.push(`**Agency:** ${df.agency_id} | **Version:** ${df.version}`);
       lines.push(`**Name:** ${df.name}`);
       if (df.description) lines.push(df.description);
+      if (df.indicator_matches) {
+        lines.push(
+          `**${df.indicator_dimension}** — ${df.indicator_verified ? `${df.indicator_match_count} published matches (verified)` : 'unverified candidates'}`,
+        );
+        lines.push(`\n\`\`\`json\n${JSON.stringify(df.indicator_matches, null, 2)}\n\`\`\``);
+      }
       lines.push('');
     }
     return [{ type: 'text', text: lines.join('\n') }];

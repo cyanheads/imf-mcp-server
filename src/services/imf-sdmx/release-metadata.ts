@@ -10,10 +10,14 @@ import { readLiteralText } from './weo-attributes.js';
 
 const PUBLICATION_DATE = 'PUBLICATION_DATE';
 const UPDATE_DATE = 'UPDATE_DATE';
-const METHODOLOGY_NOTES = 'METHODOLOGY_NOTES';
+/** IMF uses this identifier at several distinct relationship levels. */
+export const METHODOLOGY_NOTES = 'METHODOLOGY_NOTES';
 
 /** The attribute ids of a structure, as a data request names them. */
-export type StructureAttributes = Pick<DataflowStructure, 'attributeIds' | 'datasetAttributeIds'>;
+export type StructureAttributes = Pick<
+  DataflowStructure,
+  'attributeIds' | 'datasetAttributeIds' | 'countryMethodologyNotes'
+>;
 
 /**
  * The `attributes=` value that adds the release metadata to a data response, or
@@ -26,19 +30,22 @@ export type StructureAttributes = Pick<DataflowStructure, 'attributeIds' | 'data
  * counted padding toward N.
  */
 export function releaseAttributeList(
-  { attributeIds, datasetAttributeIds }: StructureAttributes,
+  { attributeIds, datasetAttributeIds, countryMethodologyNotes }: StructureAttributes,
   includeNotes: boolean,
 ): string | undefined {
   const release = [
     PUBLICATION_DATE,
     UPDATE_DATE,
     ...(includeNotes ? [METHODOLOGY_NOTES] : []),
-  ].filter((id) => datasetAttributeIds.includes(id));
+  ].filter(
+    (id) =>
+      datasetAttributeIds.includes(id) || (id === METHODOLOGY_NOTES && countryMethodologyNotes),
+  );
   return release.length > 0 ? [...attributeIds, ...release].join(',') : undefined;
 }
 
-/** A dataset's note, which the portal sends as one localized entry: `[{ "en": "…" }]`. */
-function readDatasetNote(cell: unknown): string | null {
+/** The portal sends dataset and country notes as one localized entry: `[{ "en": "…" }]`. */
+export function readLocalizedNote(cell: unknown): string | null {
   const entry: unknown = Array.isArray(cell) && cell.length === 1 ? cell[0] : undefined;
   return typeof entry === 'object' && entry !== null && 'en' in entry
     ? readLiteralText(entry.en)
@@ -61,7 +68,7 @@ export function decodeReleaseMetadata(
     publicationDate: readLiteralText(cellOf(PUBLICATION_DATE)),
     updateDate: readLiteralText(cellOf(UPDATE_DATE)),
     ...(includeNotes
-      ? { datasetMethodologyNotes: readDatasetNote(cellOf(METHODOLOGY_NOTES)) }
+      ? { datasetMethodologyNotes: readLocalizedNote(cellOf(METHODOLOGY_NOTES)) }
       : {}),
   };
 }

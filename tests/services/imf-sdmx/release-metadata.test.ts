@@ -14,6 +14,16 @@ import {
 describe('releaseAttributeList', () => {
   const ALL = ['DOI', 'PUBLICATION_DATE', 'UPDATE_DATE', 'METHODOLOGY_NOTES'];
 
+  it('requests a country note alongside release dates only when asked', () => {
+    const structure = {
+      attributeIds: ['STATUS'],
+      datasetAttributeIds: ['UPDATE_DATE'],
+      countryMethodologyNotes: true as const,
+    };
+    expect(releaseAttributeList(structure, false)).toBe('STATUS,UPDATE_DATE');
+    expect(releaseAttributeList(structure, true)).toBe('STATUS,UPDATE_DATE,METHODOLOGY_NOTES');
+  });
+
   it.each([
     [['SCALE', 'STATUS'], ALL, false, 'SCALE,STATUS,PUBLICATION_DATE,UPDATE_DATE'],
     [['SCALE', 'STATUS'], ALL, true, 'SCALE,STATUS,PUBLICATION_DATE,UPDATE_DATE,METHODOLOGY_NOTES'],

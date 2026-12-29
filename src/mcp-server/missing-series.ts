@@ -1,7 +1,6 @@
 /**
  * @fileoverview The requested series of a `+` key that returned no observation:
- * one page of them in key order, each with the reason a query for it alone
- * gives, and the page's `content[]` table.
+ * one page in key order, the history check for that page and its text table.
  * @module mcp-server/missing-series
  */
 
@@ -15,11 +14,11 @@ export const DEFAULT_MISSING_SERIES_LIMIT = 20;
 /** Most entries one page lists, about 550 KB of `structuredContent` on `WEO` keys when each carries a range (2026-12-15). */
 export const MAX_MISSING_SERIES_LIMIT = 5_000;
 
-/** A requested series that returned no observation, with the reason a query for it alone gives. */
+/** A requested series that returned no observation. History may be unavailable. */
 export interface MissingSeries {
   /** Present with `no_data_in_range`: the window the series' own observations span. */
   available_range?: { first: string; last: string };
-  reason: 'no_data' | 'no_data_in_range';
+  reason: 'no_data' | 'no_data_in_range' | 'not_checked';
   series_key: string;
 }
 
@@ -86,19 +85,19 @@ export function observedRange(observations: readonly Observation[]): {
  * so a page is computed from the sorted ranks, never walked to: work grows with
  * the returned series and the page, not with the offset or the combinations.
  *
- * An entry is `no_data_in_range` when `unfiltered` (the result before the range
- * filter, padding already dropped) holds observations for it, and `no_data`
- * when it holds none: the same split the single-series errors make.
+ * With period bounds, readHistory checks just this page without bounds or N.
+ * The per-position union may also return combinations outside the page, so
+ * only its exact ranks contribute. Undefined history means the check failed.
  *
  * A key with one combination is skipped: the result is non-empty, so it was
  * returned.
  */
-export function findMissingSeries(
+export async function findMissingSeries(
   keyMembers: readonly (readonly string[])[],
   returned: readonly Observation[],
-  unfiltered: readonly Observation[],
   { limit, offset }: { limit: number; offset: number },
-): MissingSeriesPage | undefined {
+  readHistory?: (key: string) => Promise<readonly Observation[] | undefined>,
+): Promise<MissingSeriesPage | undefined> {
   if (keyMembers.every((members) => members.length === 1)) return;
 
   const positions = keyMembers.map((members) => ({
@@ -146,28 +145,38 @@ export function findMissingSeries(
   const start = BigInt(offset);
   const end = start + BigInt(limit) < total ? start + BigInt(limit) : total;
   /** The page's ranks, each with the out-of-range observations its series has. */
-  const page = new Map<bigint, Observation[]>();
+  const page = new Map<bigint, { key: string; observed: Observation[] }>();
   let passed = 0;
   for (let place = start; place < end; place++) {
     let next = returnedRanks[passed];
     while (next !== undefined && next <= place + BigInt(passed)) next = returnedRanks[++passed];
-    page.set(place + BigInt(passed), []);
+    const rank = place + BigInt(passed);
+    page.set(rank, { key: seriesKeyAt(rank), observed: [] });
   }
-  for (const obs of unfiltered) {
-    const rank = rankOf(obs.series_key);
-    if (rank !== undefined) page.get(rank)?.push(obs);
+  let unchecked = false;
+  if (readHistory && page.size) {
+    const codes = positions.map(() => new Set<string>());
+    for (const { key } of page.values()) {
+      for (const [index, code] of key.split('.').entries()) codes[index]?.add(code);
+    }
+    const history = await readHistory(codes.map((set) => [...set].join('+')).join('.'));
+    unchecked = history === undefined;
+    for (const obs of history ?? []) {
+      const rank = rankOf(obs.series_key);
+      if (rank !== undefined) page.get(rank)?.observed.push(obs);
+    }
   }
 
   return {
     count: Number(total),
-    listed: [...page].map(([rank, observed]) =>
+    listed: [...page.values()].map(({ key, observed }) =>
       observed.length > 0
         ? {
-            series_key: seriesKeyAt(rank),
+            series_key: key,
             reason: 'no_data_in_range',
             available_range: observedRange(observed),
           }
-        : { series_key: seriesKeyAt(rank), reason: 'no_data' },
+        : { series_key: key, reason: unchecked ? 'not_checked' : 'no_data' },
     ),
     ...(end < total ? { nextOffset: Number(end) } : {}),
   };
@@ -195,8 +204,11 @@ export function formatMissingSeries(
   const extent = listed.length === count ? `${count}` : `${shown} of ${count}`;
   const continues =
     nextOffset === undefined ? '' : ` (missing_series_offset=${nextOffset} continues)`;
+  const explanation = listed.some((entry) => entry.reason === 'not_checked')
+    ? 'not_checked means the history lookup failed'
+    : 'the reason is the error a query for that series alone returns';
   return [
-    `${label}${extent}, in key order${continues}; the reason is the error a query for that series alone returns\n`,
+    `${label}${extent}, in key order${continues}; ${explanation}\n`,
     '| Series Key | Reason | Data Spans |',
     '|:-----------|:-------|:-----------|',
     ...listed.map(({ available_range, reason, series_key }) => {

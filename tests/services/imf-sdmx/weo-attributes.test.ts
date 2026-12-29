@@ -31,6 +31,11 @@ const fixture = {
               id: 'LATEST_ACTUAL_ANNUAL_DATA',
               relationship: { dimensions: ['COUNTRY', 'INDICATOR'] },
             },
+            {
+              id: 'FISCAL_SECTOR_GENERAL_GOVERNMENT_COMPOSITION',
+              relationship: { dimensions: ['COUNTRY', 'INDICATOR'] },
+            },
+            { id: 'VALUATION', relationship: { dimensions: ['COUNTRY', 'INDICATOR'] } },
           ],
         },
         dimensions: {
@@ -142,6 +147,71 @@ it.each(['WEO', 'WEO_2025_OCT_VINTAGE', 'WEO_2026_APR_VINTAGE'])(
   },
 );
 
+it('preserves sparse WEO text without guessing a sector or converting literal values', async () => {
+  const [structure] = fixture.data.structures;
+  const [dataset] = fixture.data.dataSets;
+  const cells = {
+    FISCAL_SECTOR_GENERAL_GOVERNMENT_COMPOSITION: 'Central Government',
+    FISCAL_SECTOR_INSTRUMENTS_INCLUDED_IN_GROSS_AND_NET_DEBT: 'Debt securities',
+    FISCAL_SECTOR_VALUATION_OF_DEBT: 'Nominal',
+    VALUATION: 'Cash',
+    METHODOLOGY: 'GFSM 2001',
+    START_END_MONTHS_OF_REPORTING_YEAR: 'July/June',
+    HISTORICAL_DATA_SOURCE: 'Ministry of Finance',
+    BASIS_OF_PROJECTIONS: 'Paragraph one.\nParagraph two.',
+    CHAIN_WEIGHTED: 'No',
+    PRICES_SECTOR_HARMONIZED_PRICES: 'Yes',
+    LABOR_SECTOR_EMPLOYMENT_TYPE: 'Persons',
+    TRADE_SECTOR_OIL_COVERAGE: 'Included',
+    PRIMARY_DOMESTIC_CURRENCY: 'EGP',
+  };
+  upstream({
+    data: {
+      structures: [
+        {
+          ...structure,
+          attributes: {
+            ...structure.attributes,
+            dimensionGroup: Object.keys(cells).map((id) => ({
+              id,
+              relationship: { dimensions: ['INDICATOR', 'COUNTRY'] },
+            })),
+          },
+        },
+      ],
+      dataSets: [
+        {
+          ...dataset,
+          dimensionGroupAttributes: { '0:0::': Object.values(cells).map((text) => [text]) },
+        },
+      ],
+    },
+  });
+  const result = await readWithNotes('*.PCPIPCH.A');
+  expect(result.seriesAttributes).toMatchObject({
+    general_government_coverage: 'Central Government',
+    debt_instruments: 'Debt securities',
+    debt_valuation: 'Nominal',
+    accounting_basis: 'Cash',
+    methodology_manual: 'GFSM 2001',
+    reporting_year: 'July/June',
+    historical_data_source: 'Ministry of Finance',
+    projection_basis: 'Paragraph one.\nParagraph two.',
+    chain_weighted: 'No',
+    harmonized_prices: 'Yes',
+    employment_type: 'Persons',
+    oil_trade_coverage: 'Included',
+    primary_domestic_currency: 'EGP',
+  });
+  expect(result.seriesAttributesByKey['ARG.PCPIPCH.A']).not.toHaveProperty(
+    'general_government_coverage',
+  );
+  const ordinary = await read('WEO_2025_OCT_VINTAGE');
+  expect(ordinary.seriesAttributes.general_government_coverage).toBe('Central Government');
+  expect(ordinary.seriesAttributes).not.toHaveProperty('chain_weighted');
+  expect(ordinary.seriesAttributes).not.toHaveProperty('projection_basis');
+});
+
 it('reads a complete opt-in note and reports an ambiguous cell as unknown', async () => {
   upstream();
   const result = await readWithNotes('EGY.PCPIPCH.*');
@@ -191,7 +261,13 @@ it.each([
           {
             dimensionGroupAttributes: {
               '0:0::': [['Other'], null, ['2025']],
-              '1:0::': [['FY2018/19'], ['Recovered note'], ['FY2025/26']],
+              '1:0::': [
+                ['FY2018/19'],
+                ['Recovered note'],
+                ['FY2025/26'],
+                ['Central Government'],
+                ['Cash'],
+              ],
             },
           },
         ],
@@ -236,6 +312,14 @@ it.each([
       expect(probeUrl.searchParams.toString()).toBe('attributes=series&measures=none');
       expect(result.publicationDate).toBe('2026-10-13T02:00:00Z');
       expect(result.observations).toHaveLength(2);
+      const primary = result.seriesAttributesByKey['EGY.PCPIPCH.A'];
+      expect(primary?.general_government_coverage).toBe(
+        probeFails ? undefined : 'Central Government',
+      );
+      expect(primary?.accounting_basis).toBe(notes && !probeFails ? 'Cash' : undefined);
+      expect(result.seriesAttributesByKey['ARG.PCPIPCH.A']).not.toHaveProperty(
+        'general_government_coverage',
+      );
       expect(result.seriesAttributesByKey['EGY.PCPIPCH.A']).toMatchObject({
         latest_actual_annual_data: probeFails ? null : 'FY2025/26',
         base_year: probeFails ? null : 'FY2018/19',
@@ -259,7 +343,13 @@ it.each([
       expect(result.unresolvedAttributes).toEqual(
         probeFails
           ? {
-              concepts: ['latest_actual_annual_data', 'base_year', 'methodology_notes'],
+              concepts: [
+                'latest_actual_annual_data',
+                'base_year',
+                'methodology_notes',
+                'general_government_coverage',
+                'accounting_basis',
+              ],
               widenedKey: 'EGY+ARG.PCPIPCH.*',
               widenedDimension: 'FREQUENCY',
             }

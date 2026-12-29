@@ -109,6 +109,108 @@ describe('imfGetDatabase', () => {
     (getImfSdmxService as ReturnType<typeof vi.fn>).mockReturnValue(mockSvc);
   });
 
+  describe('#105 scoped availability', () => {
+    const run = (key: string, extra: Record<string, unknown> = {}) =>
+      runToolContract(imfGetDatabase, { dataflow_id: 'WEO', key, ...extra });
+
+    it('normalizes members and retains the scope while filtering and paging', async () => {
+      const extra = {
+        available_only: false,
+        dimension_id: 'COUNTRY',
+        limit: 1,
+        codelist_filter: 'United',
+      };
+      const response = await run(' usa ++USA +gbr . * . a ', extra);
+      expect(mockSvc.fetchDataflowAvailability.mock.calls[0]?.[3]).toBe('USA+GBR.*.A');
+      expect(response.structuredContent).toMatchObject({
+        key: 'USA+GBR.*.A',
+        available_only: true,
+        series_count: 8200,
+        time_period_end: '2031-12-31',
+        notice: expect.stringContaining('1 empty + member, 1 duplicate + member'),
+        dimensions: [
+          { available_count: 2, matched_count: 2, next_offset: 1, codelist: [{ id: 'USA' }] },
+        ],
+      });
+      const text = JSON.stringify(response.content);
+      expect(text).toContain('`USA+GBR.*.A`');
+      expect(text).toContain('offset=1');
+      expect(text).toContain('duplicate + member');
+      expect(text).toContain('combination');
+      const last = await run('usa.*.a+GBR.*.A', { ...extra, offset: 1 });
+      expect(last.structuredContent).toMatchObject({
+        key: 'USA+GBR.*.A',
+        notice: expect.stringContaining('joined whole keys'),
+        dimensions: [{ codelist: [{ id: 'GBR' }] }],
+      });
+      const past = await run('USA+GBR.*.A', { ...extra, offset: 2 });
+      expect(past.structuredContent).toMatchObject({
+        notice: expect.stringContaining('past the end'),
+        dimensions: [{ codelist: [] }],
+      });
+    });
+
+    it('rejects a hierarchy with a scope but ignores blank keys', async () => {
+      expect(
+        imfGetDatabase.input.safeParse({
+          dataflow_id: 'WEO',
+          dimension_id: 'COUNTRY',
+          key: '*.*.*',
+          hierarchy_id: 'tree',
+        }).success,
+      ).toBe(false);
+      expect((await run('  ')).structuredContent).not.toHaveProperty('key');
+      expect(mockSvc.fetchDataflowAvailability).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['USA.A', 'key_dimension_mismatch'],
+      ['USA..A', 'empty_key_segment'],
+      ['USA+*.*.A', 'wildcard_in_code_list'],
+      ['US.*.A', 'invalid_key_code'],
+    ])('rejects %s before the availability lookup', async (key, reason) => {
+      const response = await run(key);
+      expect(contractError(response).data).toMatchObject({
+        reason,
+        recovery: { hint: expect.any(String) },
+      });
+      expect(JSON.stringify(response.content)).toContain(reason);
+      expect(mockSvc.fetchDataflowAvailability).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes an empty selection from unusable coverage and URL refusal', async () => {
+      mockSvc.fetchDataflowAvailability
+        .mockResolvedValueOnce({
+          series_count: 0,
+          available_codes: {},
+          time_period_start: null,
+          time_period_end: null,
+        })
+        .mockRejectedValueOnce(new Error('unusable'))
+        .mockRejectedValueOnce(
+          new McpError(JsonRpcErrorCode.InvalidParams, 'private URL', { reason: 'key_too_long' }),
+        );
+      const empty = await run('USA+USA.*.A');
+      expect(empty.structuredContent).toMatchObject({
+        key: 'USA.*.A',
+        series_count: 0,
+        time_period_start: null,
+        time_period_end: null,
+        notice: expect.stringMatching(/duplicate.*no series/i),
+        dimensions: Array(3).fill({ codelist: [], available_count: 0 }),
+      });
+      expect(JSON.stringify(empty.content)).toMatch(/no series/i);
+      expect(contractError(await run('USA.*.A')).data?.reason).toBe('availability_unavailable');
+      const refused = await run('USA+GBR.*.A');
+      expect(contractError(refused).data).toMatchObject({
+        reason: 'key_too_long',
+        position: 1,
+        memberCount: 2,
+      });
+      expect(JSON.stringify(refused)).not.toContain('private URL');
+    });
+  });
+
   it('#47 characterizes normal default previews in both result channels', async () => {
     const response = await runToolContract(imfGetDatabase, { dataflow_id: 'WEO' });
 

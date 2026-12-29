@@ -12,7 +12,11 @@ const countryList = {
   id: 'CL_WEO_COUNTRY',
   version: '1.0.1',
   codes: [
-    { id: 'DEU', names: { en: 'Germany' } },
+    {
+      id: 'DEU',
+      names: { en: 'Germany' },
+      descriptions: { en: 'Federal *republic*\nSecond | line.' },
+    },
     { id: 'G505', names: { en: 'Developing Asia' } },
     { id: 'UNKNOWN' },
   ],
@@ -27,7 +31,7 @@ const labels = {
   agencyID: 'IMF.RES',
   id: 'CL_WEO_LABELS',
   version: '1.0.1',
-  codes: [{ id: 'ROOT', name: 'Country groups' }],
+  codes: [{ id: 'ROOT', name: 'Country groups', descriptions: { en: 'All regions' } }],
 };
 const latest = { agencyID: 'IMF.RES', id: 'H_WEO_COUNTRIES', version: '1.0.1', name: 'Countries' };
 const old = { ...latest, version: '1.0.0', name: 'Earlier countries' };
@@ -119,6 +123,38 @@ describe('imf_get_database hierarchies', () => {
   });
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it('resolves opt-in definitions per source and repeated occurrence, keeping them out of ordinary pages', async () => {
+    const input = { ...countryInput, hierarchy_id: selector, limit: 5 };
+    const result = await runToolContract(imfGetDatabase, { ...input, include_definitions: true });
+    const rows = imfGetDatabase.output.parse(result.structuredContent).hierarchy?.rows;
+    expect(rows?.map((row) => row.definition)).toEqual([
+      'All regions',
+      undefined,
+      'Federal *republic*\nSecond | line.',
+      undefined,
+      'Federal *republic*\nSecond | line.',
+    ]);
+    expect(result.content).toEqual([
+      expect.objectContaining({
+        text: expect.stringContaining('Federal *republic*\\nSecond | line.'),
+      }),
+    ]);
+    const ordinary = await runToolContract(imfGetDatabase, input);
+    expect(JSON.stringify(ordinary)).not.toContain('Federal');
+    const filtered = await runToolContract(imfGetDatabase, {
+      ...input,
+      include_definitions: true,
+      codelist_filter: 'Gérmany',
+      offset: 1,
+    });
+    expect(filtered.structuredContent).toMatchObject({
+      hierarchy: {
+        matched_count: 2,
+        rows: [{ node: '0.1', definition: 'Federal *republic*\nSecond | line.' }],
+      },
+    });
+  });
 
   it('advertises both exact versions, omits the test hierarchy, and keeps internal codelist provenance off the wire', async () => {
     const result = await runToolContract(imfGetDatabase, countryInput);

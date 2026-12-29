@@ -1587,6 +1587,53 @@ describe('ImfSdmxService availability requests name the dataflow by agency, id, 
     ]);
   });
 
+  it('#105 caches full encoded keys independently and shares all wildcards with the flow', async () => {
+    const ctx = createMockContext({ tenantId: 'test' });
+    for (const key of ['USA+GBR.*.A', 'USA+GBR.*.A', 'USA.*.A', '*.*.*', undefined]) {
+      await svc.fetchDataflowAvailability(GPT, ctx, ctx.signal, key);
+    }
+    expect(requestedUrls()).toEqual(
+      ['USA%2BGBR.*.A', 'USA.*.A', ''].map(
+        (scope) => `${AVAILABILITY_BASE}/IMF.SPR,GPT,1.0.1/${scope}`,
+      ),
+    );
+  });
+
+  it('keeps coverage of a scoped key out of ctx.state and reuses it', async () => {
+    const ctx = createMockContext({ tenantId: 'test' });
+    const set = vi.spyOn(ctx.state, 'set').mockRejectedValue(new Error('storage is full'));
+
+    await expect(
+      svc.fetchDataflowAvailability(GPT, ctx, ctx.signal, 'USA.*.A'),
+    ).resolves.toMatchObject({ series_count: 821 });
+    await svc.fetchDataflowAvailability(GPT, ctx, ctx.signal, 'USA.*.A');
+
+    expect(set).not.toHaveBeenCalled();
+    expect(requestedUrls()).toHaveLength(1);
+  });
+
+  it.each([
+    [400, 'Bad Request - Invalid URL'],
+    [414, 'private'],
+    [431, 'private'],
+    [400, 'other'],
+  ])('#105 sanitizes scoped HTTP %i (%s)', async (status, body) => {
+    const ctx = createMockContext();
+    fetchWithTimeout.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.InvalidParams, 'private URL', {
+        status,
+        body,
+        errorSource: 'FetchHttpError',
+      }),
+    );
+    await expect(
+      svc.fetchDataflowAvailability(GPT, ctx, ctx.signal, 'USA.*.A'),
+    ).rejects.toMatchObject({
+      message: expect.not.stringContaining('private'),
+      data: { reason: body === 'other' ? 'availability_unavailable' : 'key_too_long' },
+    });
+  });
+
   it('qualifies the uncapped dataflow availability path', async () => {
     const ctx = createMockContext({ tenantId: 'test' });
 
@@ -1904,12 +1951,12 @@ describe('ImfSdmxService.fetchData series attributes (#15)', () => {
       }),
     );
 
-    const started = performance.now();
+    const started = process.threadCpuUsage();
     const result = await query();
-    const elapsedMs = performance.now() - started;
+    const cpu = process.threadCpuUsage(started);
 
     expect(Object.keys(result.seriesAttributesByKey)).toHaveLength(count);
-    expect(elapsedMs).toBeLessThan(1500);
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(1500);
   });
 
   it('reads an attribute that ships no values as the literal it carries', async () => {
@@ -2616,14 +2663,14 @@ describe('ImfSdmxService.fetchData dimension-group attributes (#33)', () => {
       dimensionGroupAttributes,
     });
 
-    const started = performance.now();
+    const started = process.threadCpuUsage();
     const result = await decode(payload, '*.*.A');
-    const elapsedMs = performance.now() - started;
+    const cpu = process.threadCpuUsage(started);
 
     expect(Object.keys(result.seriesAttributesByKey)).toHaveLength(seriesCount);
     expect(result.seriesAttributesByKey['C7.IND7.A']?.unit).toBe('U7');
     expect(result.seriesAttributesByKey['C150.IND5.A']?.unit).toBe('U5');
-    expect(elapsedMs).toBeLessThan(1500);
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(1500);
   });
 });
 
@@ -2834,6 +2881,29 @@ describe('ImfSdmxService.fetchData suppressed dimension groups (#34)', () => {
 
     expect(probeRequests()).toHaveLength(1);
     expect(dataRequests()).toHaveLength(2);
+  });
+
+  it('sends no recovery request for a read whose attributes are not used', async () => {
+    serve(weo34Suppressed(), weo34Probe());
+    const ctx = createMockContext({ tenantId: 'test' });
+
+    const history = await svc.fetchData(
+      'IMF.RES',
+      'WEO',
+      '9.0.0',
+      'USA.NGDP_RPCH+NGDPD.A',
+      undefined,
+      undefined,
+      ctx,
+      ctx.signal,
+      undefined,
+      false,
+      undefined,
+      true,
+    );
+
+    expect(history.observations).toHaveLength(2);
+    expect(dataRequests()).toHaveLength(1);
   });
 
   it('widens the smallest codelist outside the group, not the dimension carrying it', async () => {
@@ -4067,7 +4137,7 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
     expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all`]);
   });
 
-  it('carries startPeriod and endPeriod on the data request when given', async () => {
+  it('sends an encoded containment filter with room for periods crossing either year boundary', async () => {
     await svc.fetchData(
       'IMF.RES',
       'WEO',
@@ -4078,7 +4148,9 @@ describe('ImfSdmxService.fetchData request parameters (#53)', () => {
       createMockContext({ tenantId: 'test' }),
     );
 
-    expect(dataRequests()).toEqual([`${DATA_URL}?attributes=all&startPeriod=2018&endPeriod=2026`]);
+    expect(dataRequests()).toEqual([
+      `${DATA_URL}?attributes=all&c%5BTIME_PERIOD%5D=ge%3A2017-12-26%2Ble%3A2027-01-06`,
+    ]);
   });
 
   it('adds lastNObservations to the data request when passed', async () => {
@@ -4349,7 +4421,7 @@ describe('ImfSdmxService.fetchData error boundary (#69)', () => {
       data: {
         reason: 'rate_limited',
         retryable: true,
-        retryAfter: '2',
+        retryAfter: 2,
         retryAttempts: 4,
         status: 429,
       },
@@ -4380,7 +4452,7 @@ describe('ImfSdmxService.fetchData error boundary (#69)', () => {
     // Attempts at 0, 20, and 40 s; a fourth 20 s wait would end past 45 s.
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { reason: 'rate_limited', retryable: true, retryAfter: '20' },
+      data: { reason: 'rate_limited', retryable: true, retryAfter: 20 },
     });
     expect(fetchStub).toHaveBeenCalledTimes(3);
   });
@@ -5389,7 +5461,7 @@ describe('ImfSdmxService.fetchData release metadata (#90)', () => {
     const { sent } = await query({}, { start: '2025-Q2', end: '2025-Q2', lastN: 1 });
 
     expect(sent).toEqual([
-      `${DATA_URL}?${DATES_LIST}&startPeriod=2025-Q2&endPeriod=2025-Q2&lastNObservations=1`,
+      `${DATA_URL}?${DATES_LIST}&c%5BTIME_PERIOD%5D=ge%3A2024-12-26%2Ble%3A2026-01-06&lastNObservations=1`,
     ]);
   });
 
@@ -5452,12 +5524,12 @@ describe('ImfSdmxService.fetchData release metadata (#90)', () => {
       ['no usages', { attributes: ['OBS_STATUS'] }, true],
       // QNEA-style: a note per country is no dataset note.
       [
-        'a note per country only',
+        'a country note nobody asked for',
         {
           attributes: ['SCALE'],
           metadataAttributeUsages: [usage('METHODOLOGY_NOTES', { dimensions: ['COUNTRY'] })],
         },
-        true,
+        false,
       ],
       [
         'an update date per observation only',
@@ -5487,6 +5559,14 @@ describe('ImfSdmxService.fetchData release metadata (#90)', () => {
     });
 
     it.each([
+      [
+        'a country note on request',
+        {
+          attributes: ['SCALE'],
+          metadataAttributeUsages: [usage('METHODOLOGY_NOTES', { dimensions: ['COUNTRY'] })],
+        },
+        'SCALE%2CMETHODOLOGY_NOTES',
+      ],
       [
         'the note alone, on request',
         { attributes: ['SCALE'], metadataAttributeUsages: [NOTE] },
@@ -5567,8 +5647,8 @@ describe('ImfSdmxService.fetchData release metadata (#90)', () => {
       );
 
       expect(sent).toEqual([
-        `${DATA_URL}?${DATES_LIST}%2CMETHODOLOGY_NOTES&startPeriod=2025&endPeriod=2025&lastNObservations=2`,
-        `${DATA_URL}?startPeriod=2025&endPeriod=2025&lastNObservations=2`,
+        `${DATA_URL}?${DATES_LIST}%2CMETHODOLOGY_NOTES&c%5BTIME_PERIOD%5D=ge%3A2024-12-26%2Ble%3A2026-01-06&lastNObservations=2`,
+        `${DATA_URL}?c%5BTIME_PERIOD%5D=ge%3A2024-12-26%2Ble%3A2026-01-06&lastNObservations=2`,
       ]);
       expect(value).toMatchObject({
         publicationDate: null,

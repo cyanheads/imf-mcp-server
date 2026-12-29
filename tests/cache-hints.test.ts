@@ -4,7 +4,7 @@
  */
 
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/imf-sdmx/imf-sdmx-service.js', () => ({
   getImfSdmxService: vi.fn(),
@@ -114,7 +114,13 @@ function sseData(body: string): string {
 }
 
 describe('IMF metadata cache hints (#44)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   beforeEach(() => {
+    // The Workers transport cannot initialize a native DuckDB provider.
+    vi.stubEnv('CANVAS_PROVIDER_TYPE', 'none');
     vi.mocked(getImfSdmxService).mockReturnValue({
       fetchDataflows: vi.fn().mockResolvedValue([dataflow]),
       findDataflow: vi.fn().mockResolvedValue(dataflow),

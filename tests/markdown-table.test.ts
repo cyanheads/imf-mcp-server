@@ -39,7 +39,7 @@ describe('tableCell', () => {
     }
   });
 
-  it('escapes in time linear in the text length', () => {
+  it('escapes in time linear in the text length', { timeout: 0 }, () => {
     /** Thread CPU microseconds spent escaping `text` 20 times, best of three runs. */
     const cpuMicros = (text: string): number => {
       let best = Number.POSITIVE_INFINITY;

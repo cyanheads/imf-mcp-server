@@ -16,6 +16,7 @@ import {
   projectCodeRows,
 } from '@/mcp-server/codelist-page.js';
 import { applyCountCap, countInput } from '@/mcp-server/count-limit.js';
+import { validateDatasetKey } from '@/mcp-server/dataset-key.js';
 import { formatHierarchy, hierarchyPage, hierarchyReference } from '@/mcp-server/hierarchy-page.js';
 import {
   blankAsUnset,
@@ -42,6 +43,7 @@ export const imfGetDatabase = tool('imf_get_database', {
     'Set dimension_id to retrieve one codelist with bounded limit/offset paging after the optional codelist_filter, which keeps codes whose ID or name contains every word given. ' +
     'A selected dimension advertises any IMF hierarchies that reference its codelist. Pass hierarchy_id to page a tree by node occurrence, including links to its parents. ' +
     'Set available_only=true to page codes the dataflow actually publishes, with series and time coverage metadata; availability filtering happens before codelist_filter and paging. ' +
+    'Supply a key to restrict availability to matching series. A code listed for each dimension does not guarantee that their combination exists. ' +
     'The imf://database/{dataflow_id} resource provides the same bounded discovery summary. ' +
     "Economy codes depend on the dimension, and its codelist decides: COUNTRY, COUNTERPART_COUNTRY and JURISDICTION take ISO 3-letter codes (USA, GBR, DEU — not US, GB, DE), while REF_AREA and COUNTERPART_AREA take 2-letter codes (NA_MAIN's REF_AREA lists AE, not ARE). " +
     'The key_format field shows the exact dimension order required by imf_query_dataset. ' +
@@ -66,18 +68,24 @@ export const imfGetDatabase = tool('imf_get_database', {
       ),
       codelist_filter: blankAsUnset(z.string().trim().min(1).optional()).describe(
         "Optional words to search for in each dimension's codelist, split on spaces and commas. A code matches " +
-          'when every word appears, case-insensitively, in its code ID or name; different words may match different fields. ' +
+          'when every word appears in its ID or name. Searches ignore case, accents, quote style and, in labels, dashes between letters. ' +
           `Filtering runs before the ${CODELIST_PREVIEW_LIMIT}-entry preview or selected-dimension page. ` +
           'Example: "CPI", "GDP constant prices", or "NGDP_RPCH percent" surfaces matching WEO indicator codes.',
       ),
+      include_definitions: blankAsUnsetBoolean(z.boolean().default(false)).describe(
+        'Include distinct English code descriptions on this dimension or hierarchy page. Requires dimension_id. Definitions are not searched. Default false.',
+      ),
       available_only: blankAsUnsetBoolean(z.boolean().default(false)).describe(
-        'Return only codes reported by the dataflow-wide availability constraint. Default false keeps ordinary codelist discovery unchanged.',
+        'Return only codes reported with published data. Defaults to false. Supplying key always enables availability.',
+      ),
+      key: blankAsUnset(z.string().optional()).describe(
+        'Restrict coverage to matching series, e.g. EGY.*.*.*.Q in BOP. Use imf_query_dataset syntax in key_format order, * for every code at a position and + for alternatives. Joined whole keys must form an exact grid. Implies available_only=true. Omit for the full dataflow.',
       ),
       dimension_id: blankAsUnset(z.string().trim().min(1).optional()).describe(
         'Exact dimension ID from this tool, e.g. INDICATOR. Select one dimension to page beyond its preview.',
       ),
       hierarchy_id: blankAsUnset(z.string().trim().min(1).optional()).describe(
-        'Hierarchy ID from the selected dimension, or agency:id(version) to select an exact version, e.g. IMF.RES:H_WEO_COUNTRIES(1.0.1). Requires dimension_id and cannot be combined with available_only.',
+        'Hierarchy ID from the selected dimension, or agency:id(version) to select an exact version, e.g. IMF.RES:H_WEO_COUNTRIES(1.0.1). Requires dimension_id and cannot be combined with available_only or key.',
       ),
       limit: blankAsUnsetNumber(countInput(MAX_CODELIST_PAGE_LIMIT).optional()).describe(
         areLimitsClamped()
@@ -89,6 +97,13 @@ export const imfGetDatabase = tool('imf_get_database', {
       ),
     })
     .superRefine((input, refinement) => {
+      if (input.include_definitions && !input.dimension_id) {
+        refinement.addIssue({
+          code: 'custom',
+          path: ['dimension_id'],
+          message: 'dimension_id is required when include_definitions is true.',
+        });
+      }
       if (
         input.dimension_id === undefined &&
         (input.limit !== undefined || input.offset !== undefined)
@@ -101,12 +116,13 @@ export const imfGetDatabase = tool('imf_get_database', {
       }
       if (
         input.hierarchy_id !== undefined &&
-        (input.dimension_id === undefined || input.available_only)
+        (input.dimension_id === undefined || input.available_only || input.key !== undefined)
       ) {
         refinement.addIssue({
           code: 'custom',
           path: ['hierarchy_id'],
-          message: 'hierarchy_id requires dimension_id and cannot be combined with available_only.',
+          message:
+            'hierarchy_id requires dimension_id and cannot be combined with available_only or key.',
         });
       }
     }),
@@ -149,10 +165,16 @@ export const imfGetDatabase = tool('imf_get_database', {
       .describe(
         'True when dimensions contain published availability coverage rather than codelists.',
       ),
+    key: z
+      .string()
+      .optional()
+      .describe('Canonical key restricting availability, present when a key was supplied.'),
     series_count: z
       .number()
       .optional()
-      .describe('Total series published by the dataflow. Present when available_only is true.'),
+      .describe(
+        'Series published in the requested scope before filtering or paging. Present when available_only is true.',
+      ),
     time_period_start: z
       .string()
       .nullable()
@@ -207,6 +229,10 @@ export const imfGetDatabase = tool('imf_get_database', {
                 z
                   .object({
                     id: z.string().describe('Machine code for this dimension value, e.g. USA.'),
+                    definition: z
+                      .string()
+                      .optional()
+                      .describe('Distinct English code description, when requested and available.'),
                     name: z
                       .string()
                       .describe('Human-readable label for this value, e.g. United States.'),
@@ -290,9 +316,54 @@ export const imfGetDatabase = tool('imf_get_database', {
         'Retry in a few moments; the IMF SDMX 3.0 portal is intermittently unavailable and the catalog is cached for an hour once it succeeds.',
     },
     {
+      reason: 'key_dimension_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "Number of dot-separated segments in key does not match the dataflow's DSD dimension count",
+      severity: 'warning',
+      thrownBy: 'service',
+      recovery:
+        'Call imf_get_database to get the correct key_format for this dataflow, then reconstruct the key.',
+    },
+    {
+      reason: 'empty_key_segment',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A dot-separated position in key is empty or blank, or holds only empty + members (USA.NGDP_RPCH.+), which matches no series upstream',
+      severity: 'warning',
+      thrownBy: 'service',
+      recovery:
+        'Put * at that position to match every code there, or a code from imf_get_database to pin it.',
+    },
+    {
+      reason: 'wildcard_in_code_list',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A key position combines * with other codes in a + list, where the portal ignores the * and returns only the listed codes',
+      severity: 'warning',
+      thrownBy: 'service',
+      recovery:
+        'Use * alone at that position to match every code there, or list the wanted codes joined with +.',
+    },
+    {
+      reason: 'invalid_key_code',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "A key code is not in its dimension's codelist, checked before the availability request",
+      severity: 'warning',
+      thrownBy: 'service',
+      recovery:
+        "Replace each named code with one from its dimension's codelist — a suggested code, or one found with imf_get_database using dimension_id and codelist_filter.",
+    },
+    {
+      reason: 'key_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The IMF portal refused the availability request because its URL is too long — a + list of a few hundred codes at one position',
+      severity: 'warning',
+      thrownBy: 'service',
+      recovery:
+        'Put * at the position the message names to match every code there, or split its codes across several calls.',
+    },
+    {
       reason: 'availability_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'available_only is true and the dataflow-wide availability constraint cannot be fetched or parsed',
+      when: 'Availability was requested with key or available_only and the coverage constraint cannot be fetched or parsed',
       retryable: true,
       recovery:
         'Retry in a few moments; the IMF availability endpoint did not return usable coverage.',
@@ -325,8 +396,7 @@ export const imfGetDatabase = tool('imf_get_database', {
       .string()
       .optional()
       .describe(
-        'Populated when a codelist_filter matched no entries anywhere, or when a dimension has no ' +
-          'resolvable codelist, or when offset is past the final match.',
+        'Explains key normalization and coverage, a filter with no matches, unresolved codelists or a page past the last match.',
       ),
     requested_limit: z
       .number()
@@ -407,16 +477,21 @@ export const imfGetDatabase = tool('imf_get_database', {
       ctx.enrich({ requested_limit: input.limit, applied_limit: limit });
     }
     const pageOptions = {
+      includeDefinitions: input.include_definitions,
       ...(input.codelist_filter ? { filter: input.codelist_filter } : {}),
       ...(selectedDimension && limit !== undefined ? { limit } : {}),
       ...(selectedDimension && input.offset !== undefined ? { offset: input.offset } : {}),
     };
     let availability: Awaited<ReturnType<typeof svc.fetchDataflowAvailability>> | undefined;
-    if (input.available_only) {
+    const scope =
+      input.key === undefined ? undefined : validateDatasetKey(input.key, structure, ctx.fail);
+    if (input.available_only || scope) {
       try {
-        availability = await svc.fetchDataflowAvailability(dataflow, ctx, ctx.signal);
+        availability = await svc.fetchDataflowAvailability(dataflow, ctx, ctx.signal, scope?.key);
       } catch (err: unknown) {
         if (ctx.signal.aborted) throw err;
+        if (scope && err instanceof McpError && err.data?.reason === 'key_too_long')
+          throw scope.keyTooLong();
         if (err instanceof McpError && err.data?.reason === 'availability_unavailable') throw err;
         throw ctx.fail(
           'availability_unavailable',
@@ -462,7 +537,13 @@ export const imfGetDatabase = tool('imf_get_database', {
         codelist_truncated,
         ...counts
       } = projectCodeRows(tree.rows, pageOptions);
-      hierarchy = { reference: tree.reference, rows, ...counts };
+      hierarchy = {
+        reference: tree.reference,
+        rows: input.include_definitions
+          ? rows
+          : rows.map(({ definition: _definition, ...row }) => row),
+        ...counts,
+      };
       hierarchyTruncated = codelist_truncated;
     }
     const dimensionsToProject = hierarchy
@@ -471,13 +552,13 @@ export const imfGetDatabase = tool('imf_get_database', {
         ? [selectedDimension]
         : structure.dimensions;
     const dimensions = dimensionsToProject.map((dimension) => {
-      const codelistNames = new Map(dimension.codelist.map((entry) => [entry.id, entry.name]));
-      const sourceEntries = availability
-        ? (availability.available_codes[dimension.id] ?? []).map((id) => ({
-            id,
-            name: codelistNames.get(id) ?? id,
-          }))
-        : dimension.codelist;
+      let sourceEntries = dimension.codelist;
+      if (availability) {
+        const byId = new Map(dimension.codelist.map((entry) => [entry.id, entry]));
+        sourceEntries = (availability.available_codes[dimension.id] ?? []).map(
+          (id) => byId.get(id) ?? { id, name: id, nameIsFallback: true as const },
+        );
+      }
       return {
         id: dimension.id,
         name: dimension.name,
@@ -486,6 +567,17 @@ export const imfGetDatabase = tool('imf_get_database', {
         ...projectCodelist(sourceEntries, pageOptions),
       };
     });
+
+    const notices = scope?.notices ?? [];
+    if (scope && availability?.series_count === 0) {
+      notices.push(
+        'No series match this key. Broaden the key or omit it and set available_only=true to check the whole dataflow.',
+      );
+    } else if (scope) {
+      notices.push(
+        'Codes are listed by dimension. Their presence does not guarantee every combination exists.',
+      );
+    }
 
     /**
      * An empty codelist has two causes that render identically but need opposite
@@ -501,7 +593,7 @@ export const imfGetDatabase = tool('imf_get_database', {
       const counts = dimensions
         .map((dimension) => `${dimension.id} (${dimension.unfiltered_count})`)
         .join(', ');
-      ctx.enrich.notice(
+      notices.push(
         `No codes matched codelist_filter "${input.codelist_filter}" in any dimension. ` +
           `Unfiltered entry counts: ${counts}. ` +
           `Every word must appear in a code's ID or name — try fewer or shorter words, or omit codelist_filter to browse the first ${CODELIST_PREVIEW_LIMIT} entries per dimension.`,
@@ -513,7 +605,7 @@ export const imfGetDatabase = tool('imf_get_database', {
             .filter((dimension) => dimension.unfiltered_count === 0)
             .map((dimension) => dimension.id);
       if (unresolved.length > 0) {
-        ctx.enrich.notice(
+        notices.push(
           `No codelist resolved for ${unresolved.join(', ')} — this response lists no codes for ${unresolved.length === 1 ? 'that position' : 'those positions'} of the key. ` +
             'Check another dimension or dataflow; the structure did not provide codes for this position.',
         );
@@ -522,11 +614,12 @@ export const imfGetDatabase = tool('imf_get_database', {
         dimensions[0]?.matched_count &&
         dimensions[0].returned_count === 0
       ) {
-        ctx.enrich.notice(
+        notices.push(
           `offset ${dimensions[0].offset} is past the end of ${dimensions[0].matched_count} matching code(s) for ${selectedDimension.id}; request a smaller offset.`,
         );
       }
     }
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     return {
       dataflow_id: structure.dataflowId,
@@ -540,6 +633,7 @@ export const imfGetDatabase = tool('imf_get_database', {
       ...(availability
         ? {
             available_only: true as const,
+            ...(scope ? { key: scope.key } : {}),
             series_count: availability.series_count,
             time_period_start: availability.time_period_start,
             time_period_end: availability.time_period_end,
@@ -569,6 +663,7 @@ export const imfGetDatabase = tool('imf_get_database', {
     }
     if (result.description) lines.push(`\n${result.description}`);
     if (result.available_only) {
+      if (result.key) lines.push(`**Availability key:** \`${result.key}\``);
       if (result.series_count === undefined) {
         throw new Error('available_only output requires series_count');
       }
@@ -611,12 +706,15 @@ export const imfGetDatabase = tool('imf_get_database', {
       }
       if (dim.codelist.length > 0) {
         lines.push('**Codes:**');
-        for (const code of dim.codelist) {
-          lines.push(`- \`${code.id}\` — ${code.name}`);
-        }
+        if (dim.codelist.some((code) => code.definition !== undefined)) {
+          lines.push(`\n\`\`\`json\n${JSON.stringify(dim.codelist, null, 2)}\n\`\`\``);
+        } else
+          for (const code of dim.codelist) {
+            lines.push(`- \`${code.id}\` — ${code.name}`);
+          }
         if (dim.next_offset !== undefined) {
           lines.push(
-            `_(more matches remain — call imf_get_database with dimension_id="${dim.id}" and offset=${dim.next_offset}; each call returns at most ${MAX_CODELIST_PAGE_LIMIT} codes)_`,
+            `_(more matches remain — call imf_get_database with ${result.key ? 'the same key and filters, ' : ''}dimension_id="${dim.id}" and offset=${dim.next_offset}; each call returns at most ${MAX_CODELIST_PAGE_LIMIT} codes)_`,
           );
         }
       } else if (dim.matched_count > 0) {

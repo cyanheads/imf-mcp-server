@@ -20,6 +20,12 @@ export const hierarchyPage = z.object({
       z
         .object({
           id: z.string().describe('Code ID from the referenced codelist.'),
+          definition: z
+            .string()
+            .optional()
+            .describe(
+              'Distinct English description of the code in this source codelist, when requested and available.',
+            ),
           name: z
             .string()
             .nullable()
@@ -73,7 +79,9 @@ export function formatHierarchy(
   const selector = hierarchySelector(page.reference);
   const literalPage =
     requiresLiteralLabel(page.reference.name) ||
-    page.rows.some(({ name }) => requiresLiteralLabel(name));
+    page.rows.some(
+      ({ name, definition }) => definition !== undefined || requiresLiteralLabel(name),
+    );
   lines.push(`\n#### ${selector}${literalPage ? '' : ` — ${page.reference.name ?? 'null'}`}`);
   lines.push(
     `${page.returned_count} returned from offset ${page.offset}; ${page.matched_count} matched; ${page.unfiltered_count} before filtering.`,

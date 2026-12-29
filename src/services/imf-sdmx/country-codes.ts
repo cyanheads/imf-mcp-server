@@ -1,8 +1,24 @@
 /**
- * @fileoverview ISO 3166-1 alpha-2 and alpha-3 correspondences used in key validation hints.
+ * @fileoverview IMF economy aliases and ISO 3166-1 correspondences used in key validation hints.
  * Source: https://salsa.debian.org/iso-codes-team/iso-codes/-/blob/main/data/iso_3166-1.json
  * @module services/imf-sdmx/country-codes
  */
+
+/** IMF economy and group codes to suggest only when listed at the rejected position. */
+export const imfByAlias: ReadonlyMap<string, string> = new Map([
+  ['WLD', 'G001'],
+  ['WORLD', 'G001'],
+  ['EMU', 'G163'],
+  ['EA', 'G163'],
+  ['EU', 'G998'],
+  ['EUU', 'G998'],
+  ['G7', 'G119'],
+  ['G20', 'G120'],
+  ['XKX', 'KOS'],
+  ['XK', 'KOS'],
+  ['PSE', 'WBG'],
+  ['PS', 'WBG'],
+]);
 
 /** UK is the common alias for ISO GB. Only offer a counterpart listed in the selected dimension. */
 export const alpha3ByAlpha2: ReadonlyMap<string, string> = new Map([
