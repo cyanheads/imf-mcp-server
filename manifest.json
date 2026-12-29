@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "imf-mcp-server",
   "version": "0.6.2",
-  "description": "Query IMF SDMX 3.0 macroeconomic dataflows — WEO, BOP, CPI, exchange rates, 190 countries.",
+  "description": "IMF lending arrangements and SDMX 3.0 data for 190 countries, including WEO, BOP, CPI and FX.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",

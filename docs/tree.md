@@ -1,6 +1,6 @@
 # imf-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 18:32:24
+Generated on: 2026-12-29 15:11:32
 
 ```text
 imf-mcp-server/
@@ -138,7 +138,6 @@ imf-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -163,6 +162,7 @@ imf-mcp-server/
 │   │   │       ├── imf-dataframe-drop.tool.ts
 │   │   │       ├── imf-dataframe-query.tool.ts
 │   │   │       ├── imf-get-database.tool.ts
+│   │   │       ├── imf-get-lending-arrangements.tool.ts
 │   │   │       ├── imf-list-databases.tool.ts
 │   │   │       ├── imf-query-dataset.tool.ts
 │   │   │       └── index.ts
@@ -170,6 +170,7 @@ imf-mcp-server/
 │   │   ├── count-limit.ts
 │   │   ├── dataset-key.ts
 │   │   ├── hierarchy-page.ts
+│   │   ├── indicator-search.ts
 │   │   ├── markdown-table.ts
 │   │   ├── missing-series.ts
 │   │   ├── optional-input.ts
@@ -177,11 +178,19 @@ imf-mcp-server/
 │   ├── services/
 │   │   ├── canvas/
 │   │   │   └── canvas-accessor.ts
+│   │   ├── imf-finance/
+│   │   │   ├── arrangement.ts
+│   │   │   ├── imf-finance-service.ts
+│   │   │   ├── lending-report.ts
+│   │   │   └── members.ts
 │   │   └── imf-sdmx/
 │   │       ├── country-codes.ts
 │   │       ├── imf-hierarchy.ts
 │   │       ├── imf-sdmx-service.ts
+│   │       ├── indicator-index.ts
+│   │       ├── observation-measures.ts
 │   │       ├── release-metadata.ts
+│   │       ├── structure-reference.ts
 │   │       ├── time-period.ts
 │   │       ├── types.ts
 │   │       └── weo-attributes.ts
@@ -207,15 +216,20 @@ imf-mcp-server/
 │   │       ├── time-period.test.ts
 │   │       └── weo-attributes.test.ts
 │   ├── tools/
+│   │   ├── discovery-filter.test.ts
+│   │   ├── imf-country-notes.test.ts
 │   │   ├── imf-dataframe-describe.tool.test.ts
 │   │   ├── imf-dataframe-drop.registry.test.ts
 │   │   ├── imf-dataframe-drop.tool.test.ts
 │   │   ├── imf-dataframe-query.tool.test.ts
 │   │   ├── imf-get-database.tool.test.ts
+│   │   ├── imf-get-lending-arrangements.tool.test.ts
 │   │   ├── imf-hierarchy.test.ts
 │   │   ├── imf-list-databases.tool.test.ts
+│   │   ├── imf-observations.test.ts
 │   │   ├── imf-query-dataset.tool.test.ts
-│   │   └── imf-weo-metadata.test.ts
+│   │   ├── imf-weo-metadata.test.ts
+│   │   └── indicator-discovery.test.ts
 │   ├── cache-hints.test.ts
 │   ├── markdown-table.test.ts
 │   └── startup.test.ts

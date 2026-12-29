@@ -6,11 +6,12 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `imf_list_databases` | List IMF SDMX dataflows available on the portal, in ID, agency and version order. Returns id, agencyID, version, name, and a shortened description. Entry point — every query requires a dataflow id. | `filter` (optional words, each matched in ID, name, or description), `include_vintages` (bool, default false), `limit` (default 50; one page holds at most 1,000), `offset` (default 0) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
-| `imf_get_database` | Fetch bounded codelist previews for every dimension, or opt into paged codes with published data. Resolves human terms to SDMX codes ("United States" → USA, "Constant prices" → NGDP_RPCH). Mandatory before querying — SDMX keys are opaque without codelist lookups. | `dataflow_id`, `agency_id` (optional, auto-detected), `version` (optional), `available_only` (bool, default false), `codelist_filter` (optional words, each matched in code ID or name), `dimension_id` (optional exact selector), `limit` (default 50; one page holds at most 5,250), `offset` (requires `dimension_id`), `hierarchy_id` (from that dimension’s `hierarchies`) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
-| `imf_query_dataset` | Query a dataflow by dimension key (dot-separated codes, e.g. `USA.NGDP_RPCH.A`) over a time range. Returns observations with time, value, and status, plus unit/scale/decimals per series, an index series' reference period where published, and the dataflow's `publication_date` and `update_date`; `last_n_observations` keeps each series' last N. Values are in base units. A `+` key names each requested series that returned nothing in `missing_series`, a page at a time. With DataCanvas, large analytical result sets spill to it with a preview of 20 series' attributes and at most 100 observations, and `output_mode: canvas` explicitly stages any result; without it, or at its canvas cap on an `auto` call without `canvas_id`, all selected observations return inline. | `dataflow_id`, `agency_id`, `version`, `key` (dimension key), `start_period`, `end_period`, `last_n_observations` (any whole number from 1, per series), `include_methodology_notes`, `missing_series_limit` (default 20; at most 5,000), `missing_series_offset` (default 0), `canvas_id` (optional destination), `output_mode` (`auto` or `canvas`) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `imf_list_databases` | List IMF SDMX dataflows available on the portal, in ID, agency and version order. Returns id, agencyID, version, name, and a shortened description. Search indicator codes and names across dataflows. | `filter` (optional words, each matched in ID, name, or description), `indicator_filter`, `include_vintages` (bool, default false), `limit` (default 50; one page holds at most 1,000), `offset` (default 0) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `imf_get_database` | Fetch bounded codelist previews for every dimension, or opt into paged codes with published data. Resolves human terms to SDMX codes ("United States" → USA, "Constant prices" → NGDP_RPCH). Use the returned key format to build queries. | `dataflow_id`, `agency_id` (optional, auto-detected), `version` (optional), `key`, `include_definitions`, `available_only` (bool, default false), `codelist_filter` (optional words, each matched in code ID or name), `dimension_id` (optional exact selector), `limit` (default 50; one page holds at most 5,250), `offset` (requires `dimension_id`), `hierarchy_id` (from that dimension’s `hierarchies`) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `imf_query_dataset` | Query a dataflow by dimension key (dot-separated codes, e.g. `USA.NGDP_RPCH.A`) over a time range. Returns observations with time, value, and status, plus unit/scale/decimals per series, an index series' reference period where published, and the dataflow's `publication_date` and `update_date`; `last_n_observations` keeps each series' last N. Numeric primary values are in base units. Text and additional measures retain their published form. A `+` key names each requested series that returned nothing in `missing_series`, a page at a time. With DataCanvas, large analytical result sets spill to it with a preview of 20 series' attributes and at most 100 observations, and `output_mode: canvas` explicitly stages any result; without it, or at its canvas cap on an `auto` call without `canvas_id`, all selected observations return inline. | `dataflow_id`, `agency_id`, `version`, `key` (dimension key), `start_period`, `end_period`, `last_n_observations` (any whole number from 1, per series), `include_methodology_notes`, `missing_series_limit` (default 20; at most 5,000), `missing_series_offset` (default 0), `canvas_id` (optional destination), `output_mode` (`auto` or `canvas`) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `imf_get_lending_arrangements` | Read active commitments across members or one member’s history from IMF Financial Data. | `country` (optional), `as_of` (optional date) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 | `imf_dataframe_describe` | List DataCanvas tables and columns staged by a prior `imf_query_dataset` call. Shows table name, row count, and column schema, each column's type as DuckDB spells it (`DECIMAL(10,2)`, `INTEGER[]`). Listed only when DataCanvas is configured, like the other two dataframe tools. | `canvas_id` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
-| `imf_dataframe_query` | Run a read-only SQL SELECT against a staged DataCanvas table. Enables multi-country comparisons, time-series aggregation, and cross-indicator joins without hand-rolled loops. | `canvas_id`, `sql` (one SELECT statement; a leading `WITH … SELECT` CTE is accepted) | `readOnlyHint: true`, `openWorldHint: false` |
+| `imf_dataframe_query` | Run a read-only SQL SELECT against a staged DataCanvas table. Enables multi-country comparisons, time-series aggregation, and cross-indicator joins without hand-rolled loops. | `canvas_id`, `sql` (one SELECT statement; a leading `WITH … SELECT` CTE is accepted) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
 | `imf_dataframe_drop` | Remove one staged DataCanvas table or view without affecting other tables on the same canvas. Disabled by default, even with DataCanvas, and retained in the HTML landing-page inventory. | `canvas_id`, `table_name` from `imf_dataframe_describe` | `readOnlyHint: false`, `idempotentHint: true`, `destructiveHint: true`, `openWorldHint: false` |
 
 ### Tool Details
@@ -19,36 +20,43 @@
 
 **Input constraints:**
 - `filter`: string — split on whitespace and commas; a dataflow matches when every word appears, case-insensitively, in its id, name, or **untruncated** description (decision 18), so a term that survives only in the full text still finds its dataflow.
+- `indicator_filter` searches code IDs and English labels in the flow's `INDICATOR`, `SERIES` (SDG), `STO` (NA_MAIN), `QUESTION` (CSR), `PRODUCTION_INDEX` (PI) or `SUB_TYPE` (FFS) dimension. It combines with `filter` and `include_vintages` before paging. Use `filter` alone for flows such as CPI without a searchable dimension.
 - `limit`: whole number from 1, default 50. One page holds at most 1,000: a larger `limit` returns 1,000 and echoes `requested_limit` and `applied_limit`, and when matches remain the notice opens by naming the per-call maximum (decision 25). `offset`: integer ≥ 0, default 0. Zero, negatives and fractions are rejected.
 - Every optional input sent as `""` or whitespace only is unset (decision 26).
 
 **Output:**
 - `dataflows`: array of `{ id, agency_id, version, name, description? }` — this page only
-- `total_count`: matches for `filter` + `include_vintages`, before `limit`/`offset`
+- Indicator searches add `indicator_dimension`, `indicator_verified` and up to five `indicator_matches` (`id`, `name`) per returned flow. Only verified matches carry `indicator_match_count`. Continue with `imf_get_database` on that dimension, `available_only=true` and the same text as `codelist_filter`.
+- `total_count` counts matching flows before paging, including unverified candidates.
 - `returned_count`: length of `dataflows`; `offset`: matches skipped before this page
 
 **Enrichment:**
 - `notice`: emitted when the filter matched nothing (names the filter and the unfiltered total, and suggests fewer or shorter words), when `offset` sits past the end of the match set, or when matches remain beyond this page — the last names the exact next `offset`.
 - `requested_limit`, `applied_limit`: present only when `limit` exceeded the per-call maximum of 1,000.
 
-**Paging and description shortening.** The catalog is the first call of every workflow, and an unfiltered one used to return all 103 non-vintage dataflows with full descriptions in both channels: 116 KB, of which descriptions were 45.6 KB (median 341 characters, maximum 1,519). That is spent before the caller has chosen anything.
+**Indicator verification.** A shared DSD can list indicators a particular flow never publishes. The index joins versioned structures, concept schemes and codelists, then checks matching codes against each candidate flow’s own availability. Empty flows and confirmed misses drop out. Unavailable coverage or missing indicator IDs leave unverified candidates. The notice names those flows and any excluded for unresolved metadata. If unresolved metadata prevents a conclusive empty result, the search fails as `indicator_index_unavailable`.
+
+**Paging and description shortening.** Full descriptions can dominate the cost of browsing the catalog.
 
 Two independent cuts apply. Descriptions are truncated to 200 characters with a trailing `…`; nothing is lost, because `imf_get_database` and the `imf://database/{dataflow_id}` resource return the full text for the one dataflow the caller picks, and `filter` still searches the untruncated string. Results are then paged at 50 by default.
 
 A page must be recognizable as a page — that is what `total_count` alongside `returned_count`, the notice naming the next `offset`, and the `showing N–M` heading in `format()` are for. A bare count above a shorter list is how a page gets read as the whole catalog.
 
-Rejected: a `verbose` boolean toggling full descriptions. One flag instead of two, but an agent that does not already know the catalog is 103 entries deep has no reason to reach for it, so the expensive shape would stay the default.
+Rejected: a `verbose` boolean. Callers can fetch full text once they choose a dataflow.
 
 **Error contract:**
 ```
 errors: [
+  { reason: 'indicator_index_unavailable', code: ServiceUnavailable, retryable: true,
+    when: 'Indicator metadata is incomplete and there are no matches to return',
+    recovery: 'Retry shortly or browse with filter instead.' },
   { reason: 'dataflow_list_unavailable', code: ServiceUnavailable, retryable: true,
     when: 'The IMF SDMX structure endpoint that backs the dataflow catalog did not return a usable response',
     recovery: 'Retry in a few moments; the catalog is cached for an hour once it succeeds.' },
 ]
 ```
 
-The service applies the error boundary: a failed catalog fetch is logged with its upstream detail and rethrown as a controlled `serviceUnavailable`. Neither the resolved URL (`IMF_BASE_URL` is configurable and can name a private mirror) nor the upstream response body reaches the client. Every tool and the resource reach the catalog, so all four declare this reason.
+The service applies the error boundary: a failed catalog fetch is logged with its upstream detail and rethrown as a controlled `serviceUnavailable`. Neither the resolved URL (`IMF_BASE_URL` is configurable and can name a private mirror) nor the upstream response body reaches the client. The three SDMX tools and the database resource declare this reason.
 
 ---
 
@@ -56,7 +64,9 @@ The service applies the error boundary: a failed catalog fetch is logged with it
 
 **Input constraints:**
 - `dataflow_id`: string — value from `imf_list_databases`. No structural regex needed (codes are opaque alphanumeric, validated against the live dataflow list). Trimmed and matched case-insensitively, an exact spelling preferred; every downstream request and echo uses the catalog spelling (`weo` → `WEO`). The same resolution serves `imf_query_dataset` and the `imf://database/{dataflow_id}` resource (decision 20).
-- `available_only`: boolean, default false. When true, project the uncapped dataflow-wide availability constraint through the same bounded preview and selected-dimension paging path. Normal codelist mode remains unchanged when false or omitted.
+- `available_only` defaults to false. Set it to true for dataflow-wide coverage or pass `key` to restrict coverage to matching series. A key implies availability mode even with `available_only=false`. Both forms apply `codelist_filter` and paging after coverage selection.
+- `key` uses the validation, spelling, notices and exact-grid folding of `imf_query_dataset` (decision 27). For example, `EGY.*.*.*.Q` scopes BOP to quarterly series for Egypt.
+- `include_definitions=true` requires `dimension_id`. It adds `definition` where the source codelist supplies a distinct English description, including on hierarchy occurrences. Definitions retain paragraph breaks and do not participate in matching.
 - `agency_id`, `version`: optional; auto-detected from the catalog when omitted. A given value is trimmed and matched case-insensitively, and every downstream request uses the catalog spelling. A value no catalog entry carries fails as `dataflow_not_found`, and when the `dataflow_id` exists under another agency or version, the message names them (decision 26).
 - `codelist_filter`: optional string — trimmed once, split on whitespace and commas, and matched before paging: a code matches when every word appears, case-insensitively, in its ID or name (decision 18).
 - `dimension_id`: optional exact dimension selector. `limit` (whole number from 1, default 50) and `offset` (integer ≥ 0, default 0) are valid only when this selector is present. One page holds at most 5,250 codes, or hierarchy nodes: a larger `limit` returns 5,250, echoes `requested_limit` and `applied_limit`, and `next_offset` names the rest (decision 25).
@@ -65,11 +75,11 @@ The service applies the error boundary: a failed catalog fetch is logged with it
 **Output:**
 - `dataflow_id`, `agency_id`, `version`, `name`, `description`
 - `codelist_filter`: string, present only when a filter was applied — echoing it is what separates "your filter matched nothing" from "this codelist could not be resolved", since both render as an empty array
-- `available_only`, `series_count`, `time_period_start`, `time_period_end`: present in availability mode. The two bounds are the first and last days with data in any series, inclusive, as `YYYY-MM-DD` (`1980-01-01`, `2031-12-31` for `WEO`), or null when the constraint omits one or names no calendar date (decision 31). Every structure dimension remains in the default preview; a constraint-absent dimension has zero available and returned codes.
+- `available_only`, `series_count`, `time_period_start`, `time_period_end`: present in availability mode, with the canonical `key` when supplied. The two bounds are the first and last days with data in the selected coverage, inclusive, as `YYYY-MM-DD` (`1980-01-01`, `2031-12-31` for `WEO`), or null when the constraint omits one or names no calendar date (decision 31). Every structure dimension remains in the default preview; a constraint-absent dimension has zero available and returned codes.
 - `dimension_id`: present when one dimension was selected for paging
 - `key_format`: string — dimension names in order, e.g. `"COUNTRY.INDICATOR.FREQUENCY"` (agents must see this to construct keys without re-fetching the DSD)
 - `dimensions`: array of `{ id, name, position, codelist, codelist_truncated, available_count?, unfiltered_count, matched_count, returned_count, offset, next_offset? }`. All previews are capped at 50; a selected dimension uses the requested `limit`/`offset`. In availability mode, `available_count` is the pre-filter coverage count, code labels come from the DSD with ID fallback, then `codelist_filter` and paging compose in that order. `codelist_truncated` is true whenever matching entries were omitted before or after the returned page.
-- With a selected dimension, `hierarchies` lists the parent hierarchies of its resolved codelist. Use `hierarchy_id` for a depth-first page of occurrences. An occurrence identifies its source codelist and parent because one code can belong to several groups and presentation headings can use a different codelist.
+- With a selected dimension, `hierarchies` lists the parent hierarchies of its resolved codelist. Use `hierarchy_id` for a depth-first page of occurrences. An occurrence identifies its source codelist and parent because one code can belong to several groups and presentation headings can use a different codelist. Select by ID or `agency:id(version)` to disambiguate. `hierarchy_id` requires `dimension_id` and excludes both `key` and `available_only=true`.
 
 **Enrichment:**
 - `notice`: emitted when `codelist_filter` matched nothing in any dimension (names the filter and the unfiltered entry counts, and suggests fewer or shorter words), when a dimension has no resolvable codelist, or when an offset is past the final match. Reaches both `structuredContent` and the `content[]` trailer.
@@ -79,7 +89,7 @@ The service applies the error boundary: a failed catalog fetch is logged with it
 
 1. The dimension's `localRepresentation.enumeration` Codelist URN — present on the ESTAT- and IAEG-SDGs-authored structures the portal serves (`NA_MAIN`, `SDG`).
 2. The `coreRepresentation.enumeration` URN on the concept named by the dimension's `conceptIdentity` — the reference on IMF-authored structures, which carry no `localRepresentation`. This is what resolves the dimensions no naming convention can name: `QNEA`'s `CL_NEA_*` (codelist token differs from the DSD id), `DIP`/`IMTS`'s `COUNTERPART_COUNTRY` (reuses the primary `CL_*_COUNTRY`), and `LS`'s `CL_LS_TYPE_OF_TRANSFORMAtION` (upstream casing typo, cited verbatim in the URN).
-3. The IMF naming convention — `CL_<FLOW>_<DIM>[_PUB]` then `CL_<DIM>[_PUB]`, with the flow token taken from the DSD's own id. Retained for dimensions neither URN resolves.
+3. The naming convention tries `CL_<FLOW>_<DIM>` and its `_PUB` form, then shared `CL_<DIM>` names. It also checks a flow token without `_PUB` and the concept ID where it differs from the dimension.
 
 A URN's version routinely trails the shipped codelist's patch (`CL_CTOT_INDICATOR` cited at `2.0.0`, shipped at `2.0.1`), so lookup widens on each miss: `AGENCY:ID:VERSION` → `AGENCY:ID` → `ID`.
 
@@ -99,10 +109,21 @@ errors: [
     when: 'The dataflow catalog that dataflow_id is resolved against could not be fetched',
     recovery: 'Retry in a few moments; the catalog is cached for an hour once it succeeds.' },
   { reason: 'availability_unavailable', code: ServiceUnavailable, retryable: true,
-    when: 'available_only is true and the dataflow-wide availability constraint cannot be fetched or parsed',
+    when: 'The requested availability constraint cannot be fetched or parsed',
     recovery: 'Retry in a few moments; the IMF availability endpoint did not return usable coverage.' },
+  { reason: 'hierarchy_unavailable', code: ServiceUnavailable, retryable: true,
+    when: 'The hierarchy or its codelist references could not be resolved',
+    recovery: 'Retry or omit hierarchy_id for ordinary paging.' },
+  { reason: 'hierarchy_not_found', code: NotFound,
+    when: 'The dimension advertises no matching hierarchy',
+    recovery: 'Use a hierarchy reference advertised for the selected dimension.' },
+  { reason: 'hierarchy_ambiguous', code: ValidationError,
+    when: 'A bare hierarchy ID matches several references',
+    recovery: 'Use the exact agency:id(version) reference.' },
 ]
 ```
+
+A scoped request shares `key_dimension_mismatch`, `empty_key_segment`, `wildcard_in_code_list`, `invalid_key_code` and `key_too_long` with `imf_query_dataset`.
 
 ---
 
@@ -110,10 +131,10 @@ errors: [
 
 **Input constraints:**
 - `key`: string — dot-separated dimension codes in DSD `keyPosition` order, one segment per dimension. Use `+` to combine codes at one position (e.g. `USA+GBR.NGDP_RPCH.A`) and `*` to match every code at a position (e.g. `*.NGDP_RPCH.A`). Every position needs a code or a `*`; a blank segment (`USA..A`), or one whose `+` members are all blank (`USA.NGDP_RPCH.+`), is rejected as `empty_key_segment`, and an omitted position is rejected as `key_dimension_mismatch`. The key, each position, and each `+` member are trimmed, empty and repeated `+` members are dropped, and each code resolves case-insensitively to its codelist spelling (`usa.ngdp_rpch.a` → `USA.NGDP_RPCH.A`, `USA++GBR+usa` → `USA+GBR`); the `notice` enrichment names each position that lost a member and the key queried (decision 27). Before the data request, a `*` inside a `+` list is rejected as `wildcard_in_code_list`, and a code missing from its dimension's codelist as `invalid_key_code`, naming the position, the dimension, up to five nearest codes, and the dimension the code belongs to when it is another's (decision 20). `*` and positions whose codelist resolved empty are not checked. A key whose request URL the portal refuses for its length fails as `key_too_long`, naming the longest position (decision 27). Economy codes are the ones the dimension's codelist holds: ISO 3-letter on `COUNTRY` (USA, not US), 2-letter on `REF_AREA` (decision 5). Call `imf_get_database` first to obtain the correct `key_format` and valid codes.
-- Joined whole series keys can be folded when their distinct tuples form the full Cartesian product of the codes at each position. The count proves equivalence without enumerating the product. A sparse selection must be split across calls. A rejected country code gets its ISO counterpart alone when the dimension lists it, in either direction: `US` and `UK` → `USA` and `GBR` on `COUNTRY`, `USA` and `GBR` → `US` and `GB` on `REF_AREA`.
-- `start_period` / `end_period`: string — `YYYY` (annual), `YYYY-SN` (semi-annual), `YYYY-QN` (quarterly, e.g. `2023-Q1`), `YYYY-MM` (monthly), or a calendar-valid `YYYY-MM-DD` (daily), independent of the dataflow's own frequency. A bound is trimmed before the format check (`" 2023 "` → `2023`). Every label the portal emits is also accepted as a bound, so an observation's `time_period` round-trips. Omit either to use the full available range. Malformed or calendar-invalid values and reversed ranges are rejected before the upstream call.
-- `last_n_observations`: whole number from 1, with no maximum unless `IMF_CLAMP_LIMITS=false` (decision 25) — keeps each series' last N observations, after the period range when one is set; a series with fewer returns every one it has. "Latest" is per series: series end at different periods, and a WEO series ends in its projection years (`2031`). 0, negatives and fractions fail validation before any upstream call. The selection applies per series before placement. Forwarded upstream whenever no period bound is set and N is at most 2,147,483,646, the largest value the portal accepts (decision 22).
-- `include_methodology_notes`: boolean — adds `dataset_methodology_notes` and, on WEO and its vintages, each series' `methodology_notes`.
+- Joined whole series keys can be folded when their distinct tuples form the full Cartesian product of the codes at each position. The count proves equivalence without enumerating the product. A sparse selection must be split across calls. A rejected country code gets its ISO counterpart alone when the dimension lists it, in either direction: `US` and `UK` → `USA` and `GBR` on `COUNTRY`, `USA` and `GBR` → `US` and `GB` on `REF_AREA`. Listed IMF counterparts take precedence over ISO and spelling suggestions (`G20` → `G120`, `EU` → `G998`, `XKX` → `KOS`, `PSE` → `WBG`). Suggestions never rewrite the selection.
+- `start_period` / `end_period`: string — `YYYY` (annual), `YYYY-SN` (semi-annual), `YYYY-QN` (quarterly, e.g. `2023-Q1`), `YYYY-MM` or `YYYY-MNN` (monthly), `YYYY-Wnn` (ISO week), or a calendar-valid `YYYY-MM-DD` (daily), independent of the dataflow's own frequency. A bound is trimmed before the format check (`" 2023 "` → `2023`). Omit either to use the full available range. Malformed or calendar-invalid values and reversed ranges are rejected before the upstream call.
+- `last_n_observations`: whole number from 1, with no maximum unless `IMF_CLAMP_LIMITS=false` (decision 25) — keeps each series' last N observations, after the period range when one is set; a series with fewer returns every one it has. "Latest" is per series: series end at different periods, and a WEO series ends in its projection years (`2031`). 0, negatives and fractions fail validation before any upstream call. The selection applies per series before placement. Forwarded upstream whenever no end bound is set and N is at most 2,147,483,646, the largest value the portal accepts (decision 22).
+- `include_methodology_notes` defaults to false. It requests dataset notes, country notes where declared, and WEO series notes and details (decision 34).
 - `missing_series_limit` (default 20, at most 5,000; a larger value returns 5,000 and echoes `missing_series_requested_limit` and `missing_series_applied_limit`) and `missing_series_offset` (default 0) select the page of `missing_series` (decision 28). They change neither the observations nor whether the result is staged.
 - `agency_id`, `version`: as on `imf_get_database` — trimmed, matched case-insensitively, and a miss names the agency and version the `dataflow_id` exists under (decision 26).
 - Every optional input sent as `""` or whitespace only is unset, exactly as if omitted (decision 26).
@@ -122,16 +143,17 @@ errors: [
 **Output (inline, no canvas spill):**
 - `dataflow_id`, `key`, `start_period`, `end_period` — `dataflow_id` and `key` in their catalog and codelist spellings, as queried
 - `last_n_observations`: number — echoed when set, and rendered in `content[]` as `**Last observations:** N per series`; absent otherwise
-- `observations`: array of `{ series_key: string, time_period: string, value: number | null, status: string | null, reference_period?: string }`, ordered by the dates each period spans, earliest first, the shorter period first on the same first date (decision 9) — `value` in base units; `reference_period` is the observation's own base period, present only when the observation carries one (decision 29)
+- `observations`: array of `{ series_key: string, time_period: string, value: number | null, text_value?: string, additional_measures?: Record<string, string>, status: string | null, reference_period?: string }`, ordered by the dates each period spans, earliest first, the shorter period first on the same first date (decision 9) — numeric `value` in base units, null for a missing or textual primary measure (decision 4); `reference_period` is the observation's own base period, present only when the observation carries one (decision 29)
 - `series_attributes`: `{ unit: string | null, scale: string | null, decimals: number | null, reference_period?: string }` — the **first** series in the result; `scale` is the power of ten the series is published in, already reflected in `value` (decision 24); `reference_period` is the series' base period exactly as published, present only when the series carries one (decision 29)
 - `series_metadata`: array of `{ series_key, unit, scale, decimals, reference_period? }` in order of first appearance in `observations`, present only when the query resolved to more than one series; `series_attributes` is its entry 0
 - `code_labels` identifies each returned dimension/code pair and its published name. A missing name is null. A staged response includes labels for the preview and a `codes_table_name` for SQL joins over the complete selection.
 - `publication_date` and `update_date` on every result: the release the observations come from, exactly as the IMF publishes it (`2026-09-30T13:00:00Z`), null where the dataflow publishes none (`NA_MAIN`, `SDG`) or where `notice` says the portal refused the request for them (decision 34). A dataflow and its vintage snapshots (`COFER`, `COFER_2025_OCT_VINTAGE`) carry their own. Both are staged columns too.
 - `dataset_methodology_notes`: the English note the IMF attaches to the dataset as a whole, present only with `include_methodology_notes` and null when the dataset has none (`QNEA` and `ANEA` attach theirs per country). It is on the result only, never a staged column.
-- WEO and its vintage snapshots also return `latest_actual_annual_data`, `base_year`, and `country_update_date` for each series. Keep the IMF’s strings, including fiscal periods. `include_methodology_notes` adds each series' `methodology_notes` to the output and staged table.
-- `content[]` renders a single series' attributes on one `**Series:**` line and a multi-series result's as a table with one row per distinct combination of unit, scale, decimals, and — when any series carries one — reference period, listing every series key that has it (decision 13). An observation table adds a `Reference Period` column when any inline observation carries one
+- `country_methodology_notes` maps each selected `COUNTRY` code to its English note or null when requested on a flow attaching notes to `COUNTRY` alone. It covers the full selection even on a staged preview and stays off the table.
+- WEO and its vintages carry `latest_actual_annual_data`, `base_year` and `country_update_date`, plus `general_government_coverage` where published. `include_methodology_notes` adds `methodology_notes` and the available details listed in decision 34.
+- For textual or additional measures and whitespace-sensitive cells, `content[]` renders the result as JSON. Otherwise it renders a single series' attributes on one `**Series:**` line and a multi-series result's as a table with one row per distinct combination of unit, scale, decimals, and — when any series carries one — reference period, listing every series key that has it (decision 13). An observation table adds a `Reference Period` column when any inline observation carries one
 - `unresolved_attributes`: `{ concepts, series_count, guidance }`, present only when the attributes-only request that recovers a suppressed group fired and no response to it was read (decision 17): `concepts` names the unrecovered attributes (including requested WEO group attributes), `series_count` the series still null for one of them, and `guidance` says to retry or to query the probe's widened key, verbatim when one was built, which matches every code at the widened position
-- `missing_series`: one page of `{ series_key, reason, available_range? }` in key order, 20 entries unless `missing_series_limit` says otherwise, and `missing_series_count`, the total — the requested series of a `+` key that returned no observation while others did, `reason` being `no_data` or `no_data_in_range` with the span the series' data covers (decision 28). `missing_series_next_offset` names the next page while entries remain. All three are absent when every requested series returned, and the list is empty when `missing_series_offset` is past the last one
+- `missing_series`: one page of `{ series_key, reason, available_range? }` in key order, 20 entries unless `missing_series_limit` says otherwise, and `missing_series_count`, the total — the requested series of a `+` key that returned no observation while others did, `reason` being `no_data`, `no_data_in_range` with the historical span, or `not_checked` when the page’s history lookup failed (decision 28). `missing_series_next_offset` names the next page while entries remain. All three are absent when every requested series returned, and the list is empty when `missing_series_offset` is past the last one
 - `observation_count`: number — counted after any `last_n_observations` selection
 - `staged`: boolean (true when the complete result is stored on DataCanvas)
 - `truncated`: boolean (true only when inline `observations` is a strict preview of `observation_count`; independent of `staged`)
@@ -167,7 +189,7 @@ The staged table holds one row per returned observation (null padding dropped, d
 | `publication_date` | `VARCHAR` |
 | `update_date` | `VARCHAR` |
 
-The two reference-period columns are registered on every table, NULL where nothing is published: `series_reference_period` repeats the series' value on each of its rows, and `reference_period` carries the observation's own. The two date columns repeat the result's dates on every row, NULL where it has none. WEO tables add a `VARCHAR` column per WEO series attribute, `methodology_notes` among them when requested.
+The two reference-period columns are registered on every table, NULL where nothing is published: `series_reference_period` repeats the series' value on each of its rows, and `reference_period` carries the observation's own. The two date columns repeat the result's dates on every row, NULL where it has none. WEO tables add a `VARCHAR` column for each WEO field present on at least one selected series. `text_value` and `additional_measures` each add a `VARCHAR` column only when present somewhere in the selection. The latter holds a JSON object encoded as text.
 
 **Error contract:**
 ```
@@ -198,7 +220,7 @@ errors: [
     recovery: 'Put * at the position the message names to match every code there, or split its codes across several calls.' },
   { reason: 'invalid_period_format', code: ValidationError,
     when: 'start_period or end_period is not one of the recognized period formats',
-    recovery: 'Use YYYY (annual), YYYY-SN (semi-annual), YYYY-QN (quarterly, e.g. 2023-Q1), YYYY-MM (monthly), or a calendar-valid YYYY-MM-DD (daily).' },
+    recovery: 'Use YYYY (annual), YYYY-SN (semi-annual), YYYY-QN (quarterly, e.g. 2023-Q1), YYYY-MM or YYYY-MNN (monthly), YYYY-Wnn (ISO week), or a calendar-valid YYYY-MM-DD (daily).' },
   { reason: 'invalid_period_range', code: ValidationError,
     when: 'start_period is later than end_period',
     recovery: 'Provide start_period less than or equal to end_period (chronological order).' },
@@ -228,6 +250,23 @@ errors: [
 
 ---
 
+#### `imf_get_lending_arrangements`
+
+Omit `country` for active commitments across members. A three-letter member code selects the member’s history, including expired arrangements. The Finance selector has its own keys (`KOS` and `XKX` both select Kosovo). Use the SDMX flow `FA` for outstanding credit time series.
+
+The service requests the last month-end on or before `as_of` (ISO date, capped at today in UTC, today by default). Mid-month requests can produce false empty histories. The result reports the printed month-end, which may be earlier, and discloses any change to an explicit date. It includes `mode` (`active` or `history`), requested `country` when supplied, `as_of`, `arrangements`, `count`, `source` and `source_url`.
+
+Rows carry `member`, `facility`, `arrangement_date`, `expiration_date` and `amount_agreed_sdr`. The parser converts thousands of SDRs to whole SDRs. Missing amounts invalidate the report. Totals are excluded and “of which” rows nest in `supplements`, outside the count.
+
+| Report | Balance fields |
+|:--|:--|
+| Active | `undrawn_balance_sdr` and `member_credit_outstanding_sdr`. The latter repeats for a member and `account`, so summing it across commitments double-counts credit. Supplements carry their own `amount_outstanding_sdr`. |
+| History | `amount_drawn_sdr` and `amount_outstanding_sdr` per entry, including supplements. |
+
+Only a matching dated member page explicitly reporting no records yields an empty history. Unknown codes fail as `unknown_member` (ValidationError), mismatched or malformed reports as `invalid_lending_report` (SerializationError), and rejected requests or redirects as `report_rejected` (ServiceUnavailable). Retry `report_unavailable` (ServiceUnavailable) and `rate_limited` (RateLimited), respecting `retryAfter` when present.
+
+---
+
 #### `imf_dataframe_describe`, `imf_dataframe_query`, and `imf_dataframe_drop`
 
 All three are registered only when DataCanvas is configured (`CANVAS_PROVIDER_TYPE=duckdb`). Without it, `disabledTool()` keeps them out of `tools/list` and in the HTML landing-page inventory with `CANVAS_PROVIDER_TYPE=duckdb` as the enable hint (decision 23).
@@ -250,18 +289,21 @@ errors: [
     when: 'The canvas exists but sql references a table that is not staged on it',
     recovery: 'Call imf_dataframe_describe to list staged tables, or re-run imf_query_dataset to stage the source data again.' },
   { reason: 'invalid_sql', code: ValidationError,
-    when: 'sql is not a single SELECT statement, or is SELECT-shaped but fails to prepare',
+    when: 'sql is not a single SELECT statement, or is SELECT-shaped but fails to prepare, or returns rows with colliding column names',
     recovery: 'Send exactly one SELECT (or WITH … SELECT) statement and check names against imf_dataframe_describe.' },
   { reason: 'sql_not_permitted', code: ValidationError,
     when: 'sql parses as SELECT but the read-only gate refuses it — external-data/PRAGMA table function, a system catalog read or named (an alias or CTE spelled like a DuckDB metadata view counts), a non-allowlisted plan operator, or a file named instead of a staged table',
     recovery: 'Query only the tables listed by imf_dataframe_describe using plain SELECT features. An alias spelled like a DuckDB metadata view is refused the same way: rename it.' },
+  { reason: 'query_out_of_memory', code: DatabaseError,
+    when: 'DuckDB runs out of memory preparing or executing the query',
+    recovery: 'Filter before joining or sorting and select fewer columns. Staged tables remain available.' },
   { reason: 'sql_execution_error', code: ValidationError,
     when: 'sql prepares but fails while it runs, such as a failed cast or an arithmetic overflow',
     recovery: 'Use TRY_CAST for a conversion that can fail, cast to a wider type such as HUGEINT or DOUBLE before arithmetic that can overflow, or filter out the rows the message names.' },
 ]
 ```
 
-Every reason the DataCanvas gate and engine can raise on `query()` is mapped onto one of these five (`canvas_not_found`, `missing_table`, `invalid_sql`, `sql_not_permitted`, `sql_execution_error`) before it leaves the handler: the gate's `sql_read_only` refusal of a statement naming a file becomes `sql_not_permitted`, and `sql_parse_error` needs no entry because SELECT-shaped SQL that fails to parse surfaces as the gate's `invalid_sql`. The framework's own hints name `registerTable()` / `describe()`, which no MCP client can call.
+The handler maps known provider errors to these reasons and propagates unlisted failures. File reads (`sql_read_only`) map to `sql_not_permitted`. A specific binder hint can identify a required cast. When output names collide, assign distinct `AS` aliases so each value has its own row key.
 
 **Additional error contract on `imf_dataframe_drop`:**
 ```
@@ -294,7 +336,7 @@ None — this is a pure data server; no reusable message templates warranted.
 
 ## Overview
 
-Global macroeconomic and financial statistics from the International Monetary Fund, accessed via the IMF's SDMX 3.0 portal (`api.imf.org`). Covers 100+ dataflows including WEO projections, balance of payments, exchange rates, price indices, international liquidity, government finance, and national accounts for ~190 member countries.
+Global macroeconomic and financial statistics from the International Monetary Fund, accessed via the IMF's SDMX 3.0 portal (`api.imf.org`). Covers 100+ dataflows including WEO projections, balance of payments, exchange rates, price indices, international liquidity, government finance, and national accounts for ~190 member countries. IMF Financial Data supplies lending reports independently of SDMX discovery.
 
 The server follows the **discover → describe → query** workflow: `imf_list_databases` to find a dataflow id, `imf_get_database` to resolve dimension codes, `imf_query_dataset` to fetch observations. With DataCanvas enabled, large analytical pulls spill automatically and smaller pulls can be staged explicitly; without it, or at its canvas cap on an `auto` call without `canvas_id`, the entire selection returns inline. A staged handle is consumed through `imf_dataframe_describe` before `imf_dataframe_query`, then its table can be reclaimed through opt-in `imf_dataframe_drop`.
 
@@ -304,12 +346,12 @@ The server follows the **discover → describe → query** workflow: `imf_list_d
 
 ## Requirements
 
-- Keyless access — no API key or registration required; all data via public `api.imf.org` endpoints
+- Keyless access to `api.imf.org` for SDMX and `www.imf.org` for Financial Data reports
 - SDMX 3.0 JSON format (`application/vnd.sdmx.data+json;version=2.0` or default `application/json`)
 - Discovery: `GET /external/sdmx/3.0/structure/dataflow` → all dataflows with id, agencyID, version, name, and the DSD `structure` URN
 - Structure: `GET /external/sdmx/3.0/structure/datastructure/{agency}/{dsd_id}/{version}?references=all` → dimensions + all codelists
-- Data: `GET /external/sdmx/3.0/data/dataflow/{agency}/{flow}/{version}/{key}?startPeriod=&endPeriod=&lastNObservations=` → SDMX-JSON observations
-- Key format: dot-separated dimension codes in DSD order (e.g. `USA.NGDP_RPCH.A` for WEO; `USA.CPI._T.PCH.A` for CPI)
+- Data: `GET /external/sdmx/3.0/data/dataflow/{agency}/{flow}/{version}/{key}` with optional `attributes`, `c[TIME_PERIOD]` and `lastNObservations` (decisions 9, 22 and 34)
+- Key format: dot-separated dimension codes in DSD order (e.g. `USA.NGDP_RPCH.A` for WEO; `USA.CPI._T.IX.M` for CPI)
 - Dimension codes are positional — order is defined per-DSD, not globally uniform across dataflows
 - Economy codes are ISO 3-letter (USA, GBR, DEU, …) in `COUNTRY`, `COUNTERPART_COUNTRY` and `JURISDICTION` dimensions, ISO 2-letter in `REF_AREA` and `COUNTERPART_AREA` (decision 5)
 - Observations returned in compact SDMX-JSON format: indexed by position (e.g. `"0":["-0.257"]`) requiring resolution against `structures[0].dimensions.observation[0].values` for time labels
@@ -322,7 +364,8 @@ The server follows the **discover → describe → query** workflow: `imf_list_d
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `ImfSdmxService` | `api.imf.org` SDMX 3.0 REST API | `imf_list_databases`, `imf_get_database`, `imf_query_dataset`, `imf://database/{dataflow_id}` |
+| `ImfSdmxService` | `api.imf.org` SDMX 3.0 REST API and 2.1 availability constraints | `imf_list_databases`, `imf_get_database`, `imf_query_dataset`, `imf://database/{dataflow_id}` |
+| `getLendingReport` | IMF Financial Data month-end reports | `imf_get_lending_arrangements` |
 | Canvas accessor | `DataCanvas` from mcp-ts-core | `imf_query_dataset`, `imf_dataframe_describe`, `imf_dataframe_query`, `imf_dataframe_drop` |
 
 ---
@@ -334,7 +377,7 @@ The server follows the **discover → describe → query** workflow: `imf_list_d
 | `CANVAS_PROVIDER_TYPE` | No (default: `duckdb`) | DataCanvas for large query result spill; registers the dataframe tools. `src/config/canvas-default.ts` sets the default before any tool module loads. Requires the `@duckdb/node-api` dependency. Set to `none` to return the entire selection inline (decision 23). |
 | `IMF_ENABLE_DATAFRAME_DROP` | No (default: `false`) | Set to `true` to register the destructive `imf_dataframe_drop` table-cleanup tool. |
 | `IMF_CLAMP_LIMITS` | No (default: `true`) | A count input above its cap is reduced to the cap and the result says so. `false` rejects it and advertises the cap as the schema `maximum` (decision 25). |
-| `IMF_BASE_URL` | No (default: `https://api.imf.org/external/sdmx/3.0`) | Override base URL for testing or proxied environments. |
+| `IMF_BASE_URL` | No (default: `https://api.imf.org/external/sdmx/3.0`) | Override SDMX only. The availability URL replaces the trailing `/sdmx/3.0` with `/sdmx/2.1`. |
 | `IMF_REQUEST_TIMEOUT_MS` | No (default: `30000`) | Per-request timeout in milliseconds. IMF SDMX 3.0 responses can be slow on large dataflows. A request never runs past what is left of its call's 45-second budget (decision 30). |
 
 ---
@@ -343,11 +386,12 @@ The server follows the **discover → describe → query** workflow: `imf_list_d
 
 1. **Config and server setup** — `src/config/server-config.ts` with `IMF_BASE_URL`, `IMF_REQUEST_TIMEOUT_MS`; canvas accessor wired in `setup()`
 2. **ImfSdmxService** — `fetchDataflows()`, `fetchDataStructure()`, `fetchData()` with retry, timeout, SDMX-JSON parse; dimension key builder; observation decoder (position index → time label)
-3. **`imf_list_databases`** — list + name-filter, paged with `limit`/`offset` and shortened descriptions (the full catalog does not fit a single response worth spending)
-4. **`imf_get_database`** — DSD fetch with `?references=all`; dimensions + codelists; local name→code resolution; optional dataflow-wide availability projection
+3. **`imf_list_databases`** — catalog and indicator filters, paged with `limit`/`offset` and shortened descriptions (the full catalog does not fit a single response worth spending)
+4. **`imf_get_database`** — DSD fetch with `?references=all`; dimensions + codelists; local name→code resolution; optional definitions, hierarchy and scoped availability
 5. **`imf_query_dataset`** — key validation, data fetch, observation decode, spillover for large results
 6. **`imf_dataframe_describe` + `imf_dataframe_query` + `imf_dataframe_drop`** — canvas inspection, bounded SQL, and opt-in table cleanup (registered only when DataCanvas is configured)
 7. **`imf://database/{dataflow_id}` resource** — DSD fetch + bounded codelist discovery, stable URI
+8. **`imf_get_lending_arrangements`** — member selection, month-end lookup and report parsing
 
 Each step is independently testable.
 
@@ -362,6 +406,7 @@ Each step is independently testable.
 | Codelist | fetch per DSD dimension | Returned inline in `imf_get_database` |
 | Observation | fetch by dimension key + time range | `imf_query_dataset` |
 | Canvas table | register (spill), describe, query, drop | `imf_query_dataset` + dataframe trio |
+| Lending arrangement | active commitments or member history | `imf_get_lending_arrangements` |
 
 ---
 
@@ -372,15 +417,15 @@ Each step is independently testable.
 | # | Call | Purpose |
 |:--|:-----|:--------|
 | 1 | `GET /structure/dataflow` (cached) | Resolve dataflow_id case-insensitively to its catalog spelling; get agencyID + version if not provided |
-| 2 | `GET /structure/datastructure/{agency}/{dsd}?references=all` (cached) | Get dimension order and codelists for key validation — every code is resolved to its codelist spelling before step 3 (decision 20); get time-period codelist for observation decoding |
-| 3 | `GET /data/dataflow/{agency}/{flow}/{version}/{key}?startPeriod=&endPeriod=` | Fetch observations; `lastNObservations=N` instead of the bounds when `last_n_observations` is set without a period bound and N is at most 2,147,483,646 (decision 22); `attributes=` naming the structure's attributes plus the dataset's release metadata where it declares any (decision 34) |
-| 3a | The same request without `lastNObservations` (conditional) | Re-fetch in full when a series came back with N cells, null padding among them (decision 22) |
-| 3b | `GET /data/dataflow/.../{key with one position widened to `*`}?attributes=series&measures=none` (conditional) | Recover a dimension-group attribute a `+` key suppressed upstream (decision 17) |
-| 3c | The same request without `attributes=` (conditional) | Only when the portal answers HTTP 400 to the attribute list, run before 3b: the dates and note read as null and `notice` says so (decision 34) |
-| 4 | Observation decode | Map positional indices to time labels via `structures[0].dimensions.observation[0].values` |
+| 2 | `GET /structure/datastructure/{agency}/{dsd}/{version}?references=all` (cached) | Resolve dimension order and code spellings. Fall back to the versioned dataflow with references if needed. |
+| 3 | `GET /data/dataflow/{agency}/{flow}/{version}/{key}` | Request attributes (decision 34), a widened time window for supplied bounds (decision 9) and eligible `lastNObservations` (decision 22). |
+| 3a | Retry without the explicit attribute list | On HTTP 400 for the list, disclose missing metadata. URL length refusals still fail. |
+| 3b | `GET /data/dataflow/…/{widenedKey}?attributes=series&measures=none` | Recover suppressed group attributes when possible (decision 17). |
+| 3c | Repeat without N, retaining any time filter | Padding may have displaced observations (decision 22). |
+| 4 | Decode and apply local overlap | If a bounded selection is empty, check full history (decision 10). For partial results check the missing page (decision 28). |
 | 5 | Result placement | Return all selected rows inline, or stage observations and label lookup tables, with a preview of 20 series and up to 100 observations (decision 32). |
 
-Steps 1–2 are cache candidates (DSD rarely changes; dataflow list changes when IMF publishes new vintages). Step 3 is always live. Step 3b runs only for the response shape it can repair — a `+` key whose group came back empty — so every other query stays at one data request, and its failure leaves the query exactly as step 3 answered it.
+Catalog and structure reads use cached metadata. Observation requests are live. Conditional reads and retries share the call deadline (decision 30).
 
 ---
 
@@ -416,11 +461,13 @@ SDMX dimension keys are ordered by the DSD's `keyPosition` values, which differ 
 
 ### 4. Observation decoding: positional index → time label
 
-The SDMX-JSON compact format encodes observations as `{ "0": ["-0.257"], "1": ["2.537"], ... }` where the index is a position into `structures[0].dimensions.observation[0].values`. The decoded time label (e.g. `"2018"`, `"2023-Q2"`) must be resolved from this array. The service layer handles this; the tool returns `{ time_period, value, status }` objects, not raw indices.
+The compact observation key indexes the observation dimension’s `values` in the structure referenced by the dataset. The cell array begins with all declared measures (one by default), then observation attributes. Reading status or reference period at a fixed offset would mistake a second measure for an attribute.
+
+A finite decimal or scientific literal in the first slot yields `value`. Other nonempty primary cells retain their text in `text_value` with `value: null`. `additional_measures` maps the remaining populated measure IDs to strings, including numeric literals. Any populated measure keeps the row through padding removal.
 
 ### 5. Economy codes: the dimension's codelist decides, ISO 3-letter nearly everywhere
 
-The dimension name tells the two forms apart. Of 237 dataflows, 233 have a `COUNTRY` dimension and two ISORA ones name it `JURISDICTION`; these, and `COUNTERPART_COUNTRY`, take ISO 3-letter codes: `USA` not `US`, `GBR` not `GB`, `DEU` not `DE`, with `KOS` and `WBG` as the IMF's own. `NA_MAIN` (`REF_AREA`, `COUNTERPART_AREA`) and `SDG` (`REF_AREA`) take 2-letter codes instead: `AE`, not `ARE`. The instructions and tool descriptions state both, the 3-letter rule first, because models default to 2-letter. A code in the wrong form is still rejected, with its ISO counterpart as the one suggestion when the dimension lists it.
+The dimension name tells the two forms apart. Of 237 dataflows, 233 have a `COUNTRY` dimension and two ISORA ones name it `JURISDICTION`; these, and `COUNTERPART_COUNTRY`, take ISO 3-letter codes: `USA` not `US`, `GBR` not `GB`, `DEU` not `DE`, with `KOS` and `WBG` as the IMF's own. `NA_MAIN` (`REF_AREA`, `COUNTERPART_AREA`) and `SDG` (`REF_AREA`) take 2-letter codes instead: `AE`, not `ARE`. The instructions and tool descriptions state both, the 3-letter rule first, because models default to 2-letter. A code in the wrong form is still rejected, with its IMF or ISO counterpart as the one suggestion when the dimension lists it.
 
 ### 6. Vintage dataflows excluded from primary surface
 
@@ -440,11 +487,13 @@ The portal exposes 70+ `_VINTAGE` dataflows (e.g. `WEO_2025_OCT_VINTAGE`, `CPI_2
 - Dataflow list: cache 1 hour — changes only when IMF publishes new releases. A response without dataflows is never cached
 - A structure without dimensions is never cached
 - DSD + codelists: cache 24 hours per `(agency, dsd_id, version)` — rarely changes within a version
-- Full dataflow availability: cache 1 hour per `(agency, dataflow_id, version)` — reused across preview and selected-dimension pages
+- Full availability: cache one hour per agency, flow and version in `ctx.state`. Coverage of a caller's key goes in a separate 16 MiB `BoundedCache` keyed by request URL, since any number of keys is possible. An all-wildcard key shares the dataflow-wide entry.
+- Indicator index: cache for one hour the dimension map, once it covers every structure in the catalog, and each codelist as it arrives. A search the call budget cuts short leaves the next one less to read. Recheck catalog coverage before reusing the map. One request lists codelists of one version, since listed IDs and versions form a cross product.
 - Data observations: no cache — always live
+- Lending reports: a separate 16 MiB process cache holds successfully parsed public reports by dated URL for 24 hours. A miss makes one request with the configured timeout capped at 45 seconds.
 - MCP metadata responses: public one-hour cache hints on all six cacheable 2026-07-28 operations (`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`, `resources/read`, `server/discover`); 2025 responses are unchanged
 
-Use `ctx.state` for in-process per-tenant caching; TTL-backed via the `ttl` option on `ctx.state.set`.
+SDMX metadata uses tenant-scoped `ctx.state` with a TTL.
 
 ### 9. Periods are date spans: bounds compare by overlap, rows sort by span
 
@@ -456,7 +505,9 @@ Overlap rather than containment for the reverse case (a bound finer than the dat
 
 The same spans back input validation: a range is reversed only when `start.lo > end.hi`, so a mixed-granularity forward range (`start_period: "2023-Q2"`, `end_period: "2023"`) is accepted rather than read as reversed.
 
-Spans are keyed on dates rather than months because not every frequency the portal publishes is monthly or coarser. The recognized label set is derived from the portal rather than assumed: sweeping the `FREQUENCY` availability constraint over every dataflow in the catalog turns up five codes with data — `A`, `S`, `Q`, `M`, `D` — emitting `2023`, `2023-S1`, `2023-Q1`, `2023-M01`, and `2023-01-05` respectively. `PIP` is the semi-annual flow; `IRFCL` and `CCI` are the daily ones. (`CL_FREQ` also enumerates `W`, `H`, `B` and others; no dataflow publishes them, and the flows the constraint reports nothing for return no series either.) A date key is the plain integer `YYYYMMDD` — ordering is the only operation the comparison performs, so the closing edge of a month, quarter, half-year, or year is day 31 with no calendar lookup: no real date inside that month sorts above it and none in the next month sorts below.
+Annual, semiannual, quarterly, monthly, ISO weekly and daily labels share a `YYYYMMDD` sort key. Month and coarser spans use day 31 for the closing edge because no real date in that month sorts above it. An ISO week runs Monday through Sunday and belongs to the year of its Thursday. `2026-W01` spans 2025-12-29 through 2026-01-04, overlapping both annual observations.
+
+The portal applies containment to `c[TIME_PERIOD]`. To preserve overlaps, send `ge:` December 26 of the year before the start span and `le:` January 6 of the year after the end span. This includes the entire calendar years touched and six extra days for crossing weeks. Omit absent or unrepresentable edges. Local overlap determines the final selection.
 
 An unparsed label is kept rather than filtered, because dropping data over an unrecognized label shape is worse than ignoring the bound for it. Left silent, though, that fallback reproduces exactly the loss the string comparison caused — the response echoes a range it did not apply. So the success path carries a `notice` naming how many observations were returned unfiltered and a sample of their labels, and a shape the portal adds later surfaces instead of quietly widening a range.
 
@@ -464,13 +515,13 @@ The same spans order the result. Observations sort by the first day each period 
 
 ### 10. `no_data` distinguishes coverage from range
 
-Two unrelated causes used to share one reason. Period filtering is client-side, so a valid key with a non-overlapping range emptied the result *after* the fetch and was reported as `no_data` — whose availability enrichment then listed the caller's own codes as the ones that do have data, refuting the diagnosis it accompanied.
+When a bounded response has no observations left after padding removal and overlap filtering, the handler repeats the key without a time window or N. A failed read propagates. A successful read goes through the same local filters, so an empty portal window alone can never establish that a series has no history.
 
-The handler now checks the pre-filter observation count. Non-empty before filtering and empty after is `no_data_in_range`: it reports the requested range, the range the response actually spans, and the count excluded, and skips the availability probe entirely (both a wasted round-trip and a misleading answer for a range problem). `no_data` keeps the coverage diagnosis and the enrichment, for a key the dataflow genuinely has no series for.
+History entirely outside the requested bounds yields `no_data_in_range` with the requested range, full observed range and excluded count. Only a key with no non-padding history takes the `no_data` coverage path. Both errors render wildcard keys as copyable literals. Coverage codes and dates appear once in the message. When the first position has data, the recovery hint suggests a key retaining that position and wildcarding the others for `imf_get_database`.
 
 ### 11. Query recovery availability discloses its own listing cap
 
-The `no_data` enrichment is a bounded diagnostic on the query failure path. Its separate `AvailabilityResult` parser keeps a 20-code cap so an error stays compact, but an unannotated slice presents itself as the complete set, so a caller that does not find its own valid code in the list concludes the code is uncovered. The opt-in `imf_get_database available_only=true` discovery path uses a separate uncapped parser and cache, then bounds the full coverage through ordinary preview or selected-dimension paging; it does not widen or alter this recovery payload.
+The `no_data` enrichment is a bounded diagnostic on the query failure path. Its separate `AvailabilityResult` parser keeps a 20-code cap so an error stays compact, but an unannotated slice presents itself as the complete set, so a caller that does not find its own valid code in the list concludes the code is uncovered. The opt-in `imf_get_database` discovery path with `available_only=true` or `key` uses a separate uncapped parser and cache, then bounds the full coverage through ordinary preview or selected-dimension paging; it does not widen or alter this recovery payload.
 
 `AvailabilityDimension` therefore carries the pre-cap `count` alongside the `codes` slice, and the message states both: `INDICATOR: 20 of 46 codes with data shown (…)`. A dimension inside the cap prints its codes plain, and reads as complete because it is.
 
@@ -516,7 +567,7 @@ Series attributes were located by exact id — `UNIT`, `SCALE`, `DECIMALS_DISPLA
 
 Naming the observed exceptions would have left the same defect on whatever was not sampled, so the alias sets come from the catalog rather than from the report: every dataflow's DSD attribute list, read for the ids whose `attributeRelationship.dimensions` spans the *entire* series key. A `dimensions` relationship over a proper subset of it is a different attachment level — `dimensionGroup` in the live payload, not `series` — and reading it the same way would misidentify a defect an index into the series array cannot reach (decision 16). The declared set is a superset of what any data response carries, so it bounds the problem — 222 dataflows over 214 distinct structures yield seven full-series-key spellings, tabulated under *Decoding series attributes* above, and three dataflows outside the IMF convention: `NA_MAIN`, `SDG`, `PCPS`.
 
-`PRECISION` and `SDG`'s `UNIT_MULT` are the near misses, and both are excluded for the same structural reason: they attach to the observation, so they sit in a different list, and an index taken from one list against the other array is meaningless rather than merely wrong.
+`PRECISION` and `SDG`’s `UNIT_MULT` attach to observations. The decoder reads observation-level unit and scale at their own offsets only when the series and group leave that concept unset. Populated cells in the returned series must agree. A conflict or no usable value leaves the concept null. `PRECISION` does not supply series decimals.
 
 Two dataflows change what a caller sees. `NA_MAIN` reports scale `0` and 2 decimals where it reported nulls — and so renders a `Series:` line reading `published in units | 2 decimals`, its first. `SDG` reports units such as `PER_100000_POP`. `PCPS`'s `DECIMAL_DISPLAYED` is now located but carries no value upstream, so its output is unchanged until the IMF populates it.
 
@@ -548,23 +599,21 @@ Nothing in the response can be repaired, so the values have to be asked for agai
 | Split the `+` list into one request per code | 2 requests, 10,654 B | 2 requests, 13,649 B |
 | Widen a position, `attributes=series&measures=none` | **+6,540 B** | **+4,045 B** |
 
-`measures=none` drops the observation values and `attributes=series` drops the observation-attached attribute rows, which is what separates the last row from the first: `measures=none` alone still returns a row per period wherever a dataflow carries observation attributes, and on `PPI` that is 85 KB rather than 4 KB. Narrowing the period window — the obvious way to shrink a data response — does nothing here at all: the portal ignores `startPeriod` and `endPeriod` (see Known Limitations), which is also why this server filters ranges locally. `dimensionAtObservation=AllDimensions` inflates the same query to 972 KB, and the SDMX `c[DIM]=` component filters are accepted and ignored, so a widened position cannot be constrained back.
+`measures=none` drops the observation values and `attributes=series` drops the observation-attached attribute rows, which is what separates the last row from the first: `measures=none` alone still returns a row per period wherever a dataflow carries observation attributes, and on `PPI` that is 85 KB rather than 4 KB. The probe requests neither periods nor observations. A data query uses `c[TIME_PERIOD]` independently (decision 9).
 
 Which position is widened is the whole cost. Any `*` restores the values, and on `WEO` the choice runs from 6.5 KB for FREQUENCY to 80 KB for INDICATOR and 220 KB for COUNTRY; on `GFS_BS`, COUNTRY reaches 2 MB over 17 seconds. The probe therefore widens the position with the smallest codelist, excluding the dimensions the suppressed group is declared against, since widening one of those multiplies the group rows themselves. Codelist sizes come from the DSD, which the query has already fetched and cached. Across all 163 dataflows that declare a dimension-group unit, that rule picks a codelist of at most 34 codes — the frequency dimension on 109 of them and a narrow indicator or transformation dimension on the rest — which is what holds a probe to kilobytes: over a literal key it measured 1.7–6.5 KB, and a deliberately wide 30-country `+` list on `CPI` reached 32 KB.
 
 The two responses index their `values` lists independently — `PPI` returns TYPE_OF_TRANSFORMATION as `["IX", "POP_PCH_PT"]` for one key and the reverse for the other — so a recovered value is carried by the codes its group names, never by the slot indices it arrived under. Rows are matched to concepts exactly as decision 16 matches them: by the slots the attribute's own relationship names, so a probe row filed under a different subset cannot answer for it. The widened position is never a group dimension, so the probe's group rows cover exactly the code combinations the original key named — a widened response is broader in series but not in groups. Checked against per-series ground truth across 26 dataflows and 52 series, every recovered unit matched what the same series reports on its own literal key, `FSICDM`'s three-dimension relationship (`WQ1` → `PT`, `WGTK` → `_Z`) and `QGDP_WCA`'s reversed one included.
 
-It fires only for the shape it can fix, and an empty group is not by itself that shape. Four conditions hold together: a declared group with empty `values`; a key that combines codes with `+` at a position the group is declared against; no `*` already in the key (a key that has one is already the shape the probe would build); and a response with series to annotate. The `+` clause is what keeps the probe off ordinary traffic. Around a hundred dataflows declare a unit and publish none, and their responses carry the same empty group a suppressed one does — so keying on the empty group alone spends a request on every query against them and always ends in the same `null`: over a literal single-code key per flow, that fired on 35 of the 65 flows that returned series and recovered a value on none of them. Their `*` form ships the group empty too, so no second request could have helped. Requiring the `+` drops no recovery, because it is the portal's own trigger — across 30 dataflows that do populate the group, a `+` on any dimension outside it left the values intact (`USA+GBR.NGDP_RPCH.A` resolves normally) and a `+` on one inside it emptied them every time, down to a degenerate `NGDPD+NGDPD`. With all four in force, every query the portal answers completely costs exactly one upstream request.
+The probe needs series to annotate, an affected `+` position and no existing `*`. For coded attributes the definition has empty `values`. For requested text attributes the decoder checks the matching group rows themselves because literals have no codelist even when populated. A country note attaches to `COUNTRY` alone, while WEO group text attaches to `COUNTRY` and `INDICATOR`.
 
 Everything about the probe is bounded and optional: one GET, never retried, its own 10-second cap cut to what is left of the call's budget (decision 30), and every failure path — non-200, unparseable body, a body without SDMX data, timeout, a spent budget, a structure that will not resolve or has no position to widen — returning the query's observations unchanged. It sits on the success path of a working query, so it may add a unit but never an error. Measured live, it adds ~0.25 s to an affected query and nothing at all to an unaffected one.
 
 A failed probe is still disclosed, because the `null` it leaves is not the `null` of a dataflow that publishes no unit, and a caller cannot tell the two apart from the value. The service separates the exits by whether a probe response was read: one that answered and carried no value confirms the absence and reports nothing, while every other exit once the four conditions hold reports the concepts it left unrecovered, with the widened key when one was built. The tool turns that into `unresolved_attributes` — the concepts, the series still null for one of them, and guidance to retry or to query the widened key (`USA.NGDPD+NGDP_RPCH.*`, which matches every FREQUENCY code). The `notice` slot is not used, so the field reads the same whether or not a notice also applies. A cancellation by the caller is not a probe outcome: it is rethrown rather than reported as a disclosure on a result nobody is waiting for.
 
-### 18. Filters match every word, not one literal substring
+### 18. Filters match every word across fields
 
-`codelist_filter` and the catalog's `filter` matched the whole filter as one literal substring, so a phrase found nothing unless the caller reproduced the portal's wording and punctuation: on `WEO`, `GDP constant prices` and `Gross domestic product, constant` both missed `Gross domestic product (GDP), Constant prices, Percent change`. Both filters split on whitespace and commas and keep an entry when every token appears, case-insensitively, in any of its searched fields — code ID and name for `codelist_filter`, id, name, and full description for `filter`. Different tokens may match different fields, and every other character stays literal inside its token. One matcher serves both tools and `available_only` mode.
-
-The rule only widens. A filter with no whitespace or comma is a single token and matches exactly as a substring did, and whatever a whole filter matched literally it still matches, since each of its tokens is a substring of it. A filter made only of commas has no tokens and matches literally.
+`filter`, `codelist_filter` and `indicator_filter` split on whitespace and commas. Each word must appear in the ID or name, or for catalog `filter` in the full description. A comma-only filter matches literally. Different words can match different fields. Literal case-insensitive substrings remain valid alongside variants that ignore accents and normalize curly quotes. In prose only, dashes between letters can be omitted. A code used as its own fallback label retains ID punctuation. Definitions stay outside the search.
 
 Rejected:
 - Splitting on whitespace only: `product,` keeps its comma and still misses.
@@ -576,13 +625,13 @@ Rejected:
 
 Both availability requests (the key-scoped and dataflow-wide probes behind `no_data`, and the uncapped constraint behind `available_only`) named the dataflow by bare id. The portal resolves a bare id as `all:<id>(latest)`, and for `GPT`, published by `IMF.SPR`, that answers HTTP 404 `No such dataflow found: Dataflow=all:GPT(latest)`, while `IMF.SPR,GPT,1.0.1` answers with an 821-series constraint. `available_only` reported the 404 as a retryable outage that could never clear, and the `no_data` diagnosis degraded to its generic message.
 
-Both builders now send the SDMX 2.1 flow reference `{agency},{flow_id},{version}`, the identity the data request already uses, taken from the catalog entry the dataflow resolved to. Each part is URI-encoded and joined with literal commas (the portal also accepts `%2C`). The `available_only` cache key carries the same three parts, so one version never serves another's coverage. Across all 222 catalog dataflows, the bare form served 221 and the qualified form served all 222, reporting the same `series_count` on every flow both forms answered; `GPT` was the only one the bare form missed.
+Both builders now send the SDMX 2.1 flow reference `{agency},{flow_id},{version}`, the identity the data request already uses, taken from the catalog entry the dataflow resolved to. Each part is URI-encoded and joined with literal commas (the portal also accepts `%2C`). A discovery key is sent in full with `+` encoded as `%2B`, except that all wildcards use the unscoped URL. Coverage lists codes per dimension, so their Cartesian product can include unpublished combinations. A zero-series scope succeeds with empty lists and a notice to broaden the key.
 
 ### 20. Key codes resolve against the codelist before the data request
 
 The portal matches codes case- and whitespace-sensitively and answers an unknown code with HTTP 200 and zero series. Sent as-is, `US.NGDP_RPCH.A`, `usa.ngdp_rpch.a`, and ` USA.NGDP_RPCH.A` all reached the `no_data` diagnosis, which blamed coverage ("this code has no coverage in this dataflow") for what was a spelling, and a bad later code (`USA.NGDP_RPC.A`) drew a capped list of available codes that could omit the intended one. `dataflow_id: "weo"` failed as `dataflow_not_found`.
 
-`imf_query_dataset` now trims the key, each position, and each `+` member, then resolves every code against its own dimension's codelist from the DSD it already fetched — an exact spelling first, then a case-insensitive match. The canonical key drives the data request, both availability probes, messages, and the `key` echo. A code with no match fails as `invalid_key_code` before any data request, and every failing position is reported in one error with up to five nearest codes (codes the input prefixes, in codelist order, or failing that, codes one edit away) and the dimension it belongs to when another dimension's codelist holds it (`NGDP_RPCH.USA.A`). `*` and positions whose codelist resolved empty pass unchecked, so a valid code with no series still gets the availability diagnosis; empty `+` members never reach the check (decision 27). A `*` inside a `+` list fails as `wildcard_in_code_list`: the portal ignores it there, so `USA+*.NGDP_RPCH.A` returns USA alone where `*.NGDP_RPCH.A` returns 210 series. `dataflow_id` resolves the same way against the catalog in all three entry points; no two of the 222 catalog ids differ only by case.
+`imf_query_dataset` now trims the key, each position, and each `+` member, then resolves every code against its own dimension's codelist from the DSD it already fetched — an exact spelling first, then a case-insensitive match. The canonical key drives the data request, both availability probes, messages, and the `key` echo. A code with no match fails as `invalid_key_code` before any data request, and every failing position is reported in one error with up to five nearest codes (a listed IMF alias target or ISO counterpart alone, otherwise codes the input prefixes, in codelist order, or failing that, codes one edit away) and the dimension it belongs to when another dimension's codelist holds it (`NGDP_RPCH.USA.A`). `*` and positions whose codelist resolved empty pass unchecked, so a valid code with no series still gets the availability diagnosis; empty `+` members never reach the check (decision 27). A `*` inside a `+` list fails as `wildcard_in_code_list`: the portal ignores it there, so `USA+*.NGDP_RPCH.A` returns USA alone where `*.NGDP_RPCH.A` returns 210 series. `dataflow_id` resolves the same way against the catalog in all three entry points; no two of the 222 catalog ids differ only by case.
 
 Rejected:
 - Upper-casing the key: codelists carry mixed-case codes (`BofAML` and `IfWKI` in `CL_ORGANIZATION`), so only the codelist knows a code's spelling.
@@ -594,23 +643,23 @@ Rejected:
 
 Seven dataflows name the flag `OBS_STATUS` and declare no `STATUS`: `NA_MAIN` and `SDG` ship it coded (index `0` is `A`, a normal value), and `GS_ED`, `GS_LEPM`, `GS_LGRGHTS`, `GS_CGI` and `GS_ATF` declare it uncoded and leave it empty on every latest observation. The flag is located by concept, as unit and scale are (decision 15): `STATUS`, then `OBS_STATUS`. Confidentiality flags (`CONF_STATUS`, `CONFIDENTIALITY_STATUS`) are never read as it.
 
-A null value with no status is calendar padding, carried for periods before a series starts, and `imf_query_dataset` drops it. Once statuses decode, null values arrive flagged too. A sweep of live payloads across the catalog found `NA` (`GFS_SOEF`, `FAS`, `FSIBSIS`), `n.a.` (`CPI`), `na` (`FSIBSIS`), `T` (`ER`), `C` (`IIPCC`), `B` and `K` (`MFS_*`), `NP`, `ND`, `N/D`, `nd`, `n.d.`, `-`, `.`, `o`, and free-text removal notes on `FAS` (`/temporarily removed …`, `… - Removed - Temp`). `NA`, `n.a.` and `na` say only that the value is not available, which the null already says, so a null value whose only status is one of them (compared case-insensitively) is dropped as padding as well. Any other status says something the null does not, and that row is kept, inline and on the canvas.
+A row with no populated measure and no status is calendar padding, carried for periods before a series starts, and `imf_query_dataset` drops it. Once statuses decode, null values arrive flagged too. A sweep of live payloads across the catalog found `NA` (`GFS_SOEF`, `FAS`, `FSIBSIS`), `n.a.` (`CPI`), `na` (`FSIBSIS`), `T` (`ER`), `C` (`IIPCC`), `B` and `K` (`MFS_*`), `NP`, `ND`, `N/D`, `nd`, `n.d.`, `-`, `.`, `o`, and free-text removal notes on `FAS` (`/temporarily removed …`, `… - Removed - Temp`). `NA`, `n.a.` and `na` say only that the value is not available, which the null already says, so a row with no populated measure whose only status is one of them (compared case-insensitively) is dropped as padding as well. Any other status says something the null does not, and that row is kept, inline and on the canvas.
 
 Rejected:
 - Adding `ND`/`n.d.`, `NP`, `-` or `.` to the not-available set: each has another reading (not disclosed, not published, nil), and dropping a row that carries one would discard it.
 
-### 22. `last_n_observations` is forwarded only without a period bound, and re-fetched when padding can hide rows
+### 22. Forward `last_n_observations` only without an end bound
 
 "The latest value for every country" fetched the full history: `CPI` `*.CPI._T.YOY_PCH_PA_PT.M` is 2,931,133 bytes and 64,422 observations across 191 series, and `?lastNObservations=1` is 26,777 bytes, one observation per series. The portal honors `lastNObservations` per series, so the parameter is worth forwarding, but three of its behaviors decide when:
 
-- It ignores the period bounds (Known Limitations), taking the last N of the whole series: `USA.NGDP_RPCH.A?lastNObservations=1&endPeriod=2020` returns `2031`, which the local range filter then empties. So N is forwarded only when neither `start_period` nor `end_period` is set. With a bound, the request goes out as before, the range applies locally, and each series' last N inside it is kept — the SDMX window semantics.
-- It counts null padding toward N, and some series end in padding: `JAM.CPI._T.IX.M` ends `2026-M07` = 152.7, then a null `2026-M08`. At N=1 that series' only row is padding, the drop (decision 21) removes it, and the series vanishes. Padding can hide a real row only in a series that came back with N cells, padding among them, so then the request is repeated without the parameter and N is selected locally. A series that came back shorter than N came back whole, padding included, and dropping that padding loses nothing; a response with no padding is each series' last N cells, already the answer. Of 83 dataflows scanned at N=1, 34,749 series in 7 dataflows end in such a row; `*.CPI._T.YOY_PCH_PA_PT.M`, `WEO`, and `QNEA` have none.
-- It accepts values up to 2,147,483,646 with the same `dataSets` as the plain request; 2^31 − 1 draws an HTTP 403 gateway page and 2^53 − 1 an HTTP 400. Every N up to 2,147,483,646 is therefore forwarded, and a larger one is not sent: the request goes out without `lastNObservations`, which returns every observation, and N is applied locally to the whole result, so it needs no notice. Re-fetching whenever a forwarded response carried any padding cost a request for nothing: at N = 10,000, CPI `*.CPI._T.IX.M`, every series of which is shorter than N and so comes back whole, took two requests, 14.6 MB and about 21 s, where the forwarded request alone returns the same 66,881 rows in one 7.3 MB response.
+- The widened upper margin can contain newer rows that displace observations inside the requested range. With `end_period`, apply N locally. A start bound alone cannot displace newer rows, so the portal can apply N.
+- It counts null padding toward N, and some series end in padding: `JAM.CPI._T.IX.M` ends `2026-M07` = 152.7, then a null `2026-M08`. At N=1 that series' only row is padding, the drop (decision 21) removes it, and the series vanishes. Padding can hide a real row only in a series that came back with N cells, padding among them, so then the request is repeated without N but with the same time filter and N is selected locally. A series that came back shorter than N came back whole, padding included, and dropping that padding loses nothing; a response with no padding is each series' last N cells, already the answer. Of 83 dataflows scanned at N=1, 34,749 series in 7 dataflows end in such a row; `*.CPI._T.YOY_PCH_PA_PT.M`, `WEO`, and `QNEA` have none.
+- It accepts values up to 2,147,483,646 with the same `dataSets` as the plain request; 2^31 − 1 draws an HTTP 403 gateway page and 2^53 − 1 an HTTP 400. Without an end bound, every N up to 2,147,483,646 is forwarded, and a larger one is not sent: the request goes out without `lastNObservations`, which returns the requested window, and N is applied locally to the whole result, so it needs no notice. Re-fetching whenever a forwarded response carried any padding cost a request for nothing: at N = 10,000, CPI `*.CPI._T.IX.M`, every series of which is shorter than N and so comes back whole, took two requests, 14.6 MB and about 21 s, where the forwarded request alone returns the same 66,881 rows in one 7.3 MB response.
 
-Selection runs after the emptiness checks, which therefore see the same set they see without N: `no_data` and `no_data_in_range` fire for the same inputs and report the same ranges. `observation_count`, the inline preview, and the staged table all carry the selected rows, and the applied value is echoed on both channels, since a one-row-per-series result has to say it was selected.
+Final selection runs after local filtering. The count, preview and staged table all reflect the selected rows, and both channels echo N.
 
 Rejected:
-- Forwarding N alongside a period bound: the portal ignores the bound, so a past window comes back empty.
+- Forwarding N with an end bound can empty an otherwise populated historical window.
 - Selecting locally only: exact, but it always downloads the full history and gives up the saving on keys whose series end in data.
 
 ### 23. The caller controls inline selection
@@ -621,7 +670,9 @@ The dataframe tools are gated on canvas presence with `disabledTool()`. Without 
 
 ### 24. Scale is the power of ten a series is published in
 
-`SCALE` (`UNIT_MULT` on `NA_MAIN`) was described as a factor to apply to the values. The portal already returns `value` in base units. On every dataflow checked with a non-zero scale (`WEO`, `BOP`, `IL`, `MFS_MA`, `COFER`, `GFS_SOO`, `IMTS`), the value matches a scale-0 sibling or a known aggregate in base units: `WEO` `USA.NGDPD.A` 2024 is 29,298,025,000,000 at scale 9, and `BOP` reports the US current account at the same magnitude at scale 6. A caller following the old description was off by up to 10^9.
+`SCALE` (`UNIT_MULT` on `NA_MAIN`) was described as a factor to apply to the values. Most flows supply base units directly. On every dataflow checked with a non-zero scale (`WEO`, `BOP`, `IL`, `MFS_MA`, `COFER`, `GFS_SOO`, `IMTS`), the value matches a scale-0 sibling or a known aggregate in base units: `WEO` `USA.NGDPD.A` 2024 is 29,298,025,000,000 at scale 9, and `BOP` reports the US current account at the same magnitude at scale 6. A caller following the old description was off by up to 10^9.
+
+For `IMF.STA`’s `AI_HUB_AI_INVESTMENT` only, scale `6` denotes values supplied in millions. The decoder shifts the primary decimal exponent by six before converting to a number, retaining the original scale code. `SDG` can also report `UNIT_MULT=6` while sending base units, so a blanket conversion would multiply its values twice.
 
 Scale is described as the power of ten the IMF publishes the series in, and each description that reaches a caller says values are in base units: `value`, both `scale` fields, and the tool description, which is the only text a canvas row's `scale` column has. In `content[]`, `"0"` renders `published in units`, any other code N renders `published in units of 10^N`, and the observation table's value column reads `Value (base units)`. `structuredContent` and canvas rows keep the raw code.
 
@@ -636,7 +687,7 @@ The caps are sized to the data (2026-12-15):
 | Page | Cap | Sizing |
 |:-----|--:|:-------|
 | Dataflows (`imf_list_databases`) | 1,000 | more than four times the whole catalog, 237 dataflows with vintages |
-| Codes, or hierarchy nodes, in one dimension (`imf_get_database`) | 5,250 | holds the longest codelist a catalog dimension uses (`SDG` `CUST_BREAKDOWN`, 5,001 codes) and keeps the heaviest run of codes in any published codelist under 1 MB on each response surface |
+| Codes, or hierarchy nodes, in one dimension (`imf_get_database`) | 5,250 | holds the longest codelist a catalog dimension uses (`SDG` `CUST_BREAKDOWN`, 5,001 codes). Definitions can increase the response size. |
 | `missing_series` entries (`imf_query_dataset`) | 5,000 | about 550 KB of `structuredContent` on `WEO` keys when each entry carries a range (decision 28) |
 
 `last_n_observations` only selects, so it has no page size and takes any whole number from 1 (decision 22); N past a series' length returns the series whole.
@@ -651,7 +702,7 @@ Rejected: removing the caps, which would leave discovery pages unbounded.
 
 ### 26. A blank optional input is unset
 
-Form-based clients send every optional field they display as `""`. `agency_id: ""` failed as `dataflow_not_found`, `codelist_filter`, `dimension_id`, and `filter` failed their `min(1)`, the paging and enum fields failed their types, and a whitespace-only period failed `invalid_period_format`. On all three tools, every optional input sent as `""` or whitespace only is now unset: defaults and auto-detection apply, and nothing blank reaches an upstream request. One preprocess wrapper (`src/mcp-server/optional-input.ts`) does it, and `toJSONSchema` emits only the inner schema, so `tools/list` is unchanged. The framework's numeric- and boolean-string repair does not reach a field routed through a preprocess, so the wrapper repeats it with the same rule (`"50"` → 50; `"01"` and `"1e3"` stay rejected).
+Form-based clients send every optional field they display as `""`. `agency_id: ""` failed as `dataflow_not_found`, `codelist_filter`, `dimension_id`, and `filter` failed their `min(1)`, the paging and enum fields failed their types, and a whitespace-only period failed `invalid_period_format`. On the three SDMX tools, every optional input sent as `""` or whitespace only is now unset: defaults and auto-detection apply, and nothing blank reaches an upstream request. One preprocess wrapper (`src/mcp-server/optional-input.ts`) does it, and `toJSONSchema` emits only the inner schema, so `tools/list` is unchanged. The framework's numeric- and boolean-string repair does not reach a field routed through a preprocess, so the wrapper repeats it with the same rule (`"50"` → 50; `"01"` and `"1e3"` stay rejected).
 
 A non-blank `agency_id` or `version` is trimmed and matched case-insensitively, since no two catalog agency ids or versions differ only by case, and the resolved catalog spelling drives every request. One that names no catalog entry still fails `dataflow_not_found`, and when the `dataflow_id` exists under another agency or version, the message names them (`version: "9.0.1"` → `It exists under IMF.RES 9.0.0`) and says to omit `agency_id` and `version`; that error's recovery hint then points at `imf_list_databases` instead, so `content[]` does not repeat the advice. A padded non-blank `start_period`/`end_period` is trimmed like the key, rather than failing `invalid_period_format`.
 
@@ -659,7 +710,7 @@ Rejected: a `z.union` with `z.literal('')` per field, which leaves every handler
 
 ### 27. The key is normalized before any check, and the data request fails without upstream detail
 
-An empty `+` member passed the key checks and reached the portal, which ignores it: `USA+.NGDP_RPCH.A` returned USA while echoing the malformed key, and a position of only empty members (`+.NGDP_RPCH.A`, `USA.NGDP_RPCH.+`) counted as non-empty, skipped the codelist check, and failed as `no_data` blaming code `'+'`. A repeated member was sent as-is and counted toward the portal's URL limit. The trim step now drops empty and repeated members (after codelist resolution too, so `usa+USA` is one member), and a position left with none fails as `empty_key_segment`. Every check, the data request, and the `key` echo see that normalized key, and the handler keeps its codes per position (`keyMembers`) for anything that counts requested series. The response's single `notice` slot is composed in one place from every notice that applies — the dropped-member notice, the refused-release-metadata notice (decision 34), the period-label notice, and the past-the-end `missing_series_offset` notice — and the composed text without the past-the-end notice is what the response budget measures (decision 2).
+An empty `+` member passed the key checks and reached the portal, which ignores it: `USA+.NGDP_RPCH.A` returned USA while echoing the malformed key, and a position of only empty members (`+.NGDP_RPCH.A`, `USA.NGDP_RPCH.+`) counted as non-empty, skipped the codelist check, and failed as `no_data` blaming code `'+'`. A repeated member was sent as-is and counted toward the portal's URL limit. The trim step now drops empty and repeated members (after codelist resolution too, so `usa+USA` is one member), and a position left with none fails as `empty_key_segment`. Every check, the data request, and the `key` echo see that normalized key, and the handler keeps its codes per position (`keyMembers`) for anything that counts requested series. Scoped availability uses the same validator. A joined set of whole keys folds only if its distinct tuples cover the exact Cartesian product. A sparse grid or mixed wildcard and literal position fails as `key_dimension_mismatch`.
 
 The portal's IIS front end refuses a long data URL with HTTP 400 and an HTML "Bad Request - Invalid URL" page: an encoded key of 1,524 characters was accepted and 1,531 refused (WEO, 2026-10-16), and a 28,000-character request line drew HTTP 431 through a loopback proxy. `fetchData` classifies a 400 carrying that page, a 414, or a 431 as `key_too_long` (`InvalidParams`, not retried), and the tool names the position whose codes are longest. Every other data-request failure carries the service's own message and no upstream body, URL, or host in its `data` — the boundary the catalog fetch already applies (`IMF_BASE_URL` can name a private mirror). One a later call can get past carries a declared reason (decision 30); a 401/403/404, reachable only through a misrouted `IMF_BASE_URL`, keeps its code and status with none. The attributes-only group probe (decision 17) never fails a query, but its debug line goes through `ctx.log`, which reaches the client, so it names a failure by error code, source, and status only.
 
@@ -671,9 +722,13 @@ Rejected:
 
 The portal answers a `+` key by omitting every requested series that has no data, with HTTP 200: `WEO` `USA+ASM.NGDP_RPCH.A` comes back as USA's series alone, and `CPI` `USA+VEN.CPI._T.YOY_PCH_PA_PT.M` over 2020-M01 – 2020-M03 as USA's three rows, while VEN's data spans 2011-M01 – 2016-M12. The same series queried alone fails as `no_data` or `no_data_in_range`, so a comparison dropped a country without a word, and a single returned series carries no per-series list that could show the gap.
 
-A requested series is one cell of the product of the codes at each position (`keyMembers`, decision 27), a `*` position kept as `*`: `USA+ASM.NGDP_RPCH.*` requests `USA.NGDP_RPCH.*` and `ASM.NGDP_RPCH.*`. A cell is returned when an observation in the full result — after the padding drop and the range filter, before staged-preview selection — carries its codes at every literal position. A cell with no such observation is listed in `missing_series` as `no_data_in_range`, with the span its data covers, when the result before the range filter holds observations for it, and as `no_data` otherwise: the reasons and range the single-series query reports, a series whose only in-range cell is padding included. `missing_series` is one page of them in key order, and the caller selects it: `missing_series_limit` (default 20, at most 5,000) and `missing_series_offset`. `missing_series_count` is the total, `missing_series_next_offset` is present while entries remain, and an entry has the same reason and range on any page. The `content[]` heading states which entries it shows (`21–26 of 26`) and, while more remain, the next offset. An offset past the end returns an empty list, the full count and a notice, and `content[]` renders no table. A data request is not cached, so each further page repeats the query; setting the limit to `missing_series_count` reads up to 5,000 entries in one call. The page changes neither the observations nor whether the result is staged (decision 2).
+A requested series is one cell of the product of the codes at each position (`keyMembers`, decision 27), a `*` position kept as `*`: `USA+ASM.NGDP_RPCH.*` requests `USA.NGDP_RPCH.*` and `ASM.NGDP_RPCH.*`. A cell is returned when an observation in the full result — after the padding drop and the range filter, before staged-preview selection — carries its codes at every literal position.
 
-Each returned series falls in exactly one cell, so the total is the cell count less the returned cells. A cell is numbered by its place in key order, the last position varying fastest, so the page is computed rather than walked to: each returned series' number is sorted, and the offset moves past every returned number at or before it. The numbers are `BigInt`, since a key the portal accepts can name more than 2^53 cells (the count is rounded above that). Work grows with the returned series and the page size, never with the offset or the number of cells. A wide key costs no Cartesian expansion and no upstream request. A key without `+` has one cell, which a successful result returned, and a key with every cell missing still fails as `no_data` or `no_data_in_range`, so neither changes. `last_n_observations` selects after the computation and never empties a series, so it never produces an entry.
+For a bounded query, one history request without dates or N checks the listed page only. It combines the page’s codes per position, retains wildcards and ignores combinations outside the page. An empty page skips the request. History supplies `no_data_in_range` and the span, or `no_data` when absent. If the lookup fails, the returned observations survive, the affected entries say `not_checked` without a span and a notice explains why. Cancellation still propagates. Without bounds no extra history read is needed.
+
+`missing_series_limit` (default 20, maximum 5,000) and `missing_series_offset` select a page in key order. `missing_series_count` is the total. `missing_series_next_offset` points to the next page while entries remain. An offset past the end returns an empty list, the full count and a notice. Each page repeats the live query. Page selection does not affect placement.
+
+Each returned series falls in exactly one cell, so the total is the cell count less the returned cells. A cell is numbered by its place in key order, the last position varying fastest, so the page is computed rather than walked to: each returned series' number is sorted, and the offset moves past every returned number at or before it. The numbers are `BigInt`, since a key the portal accepts can name more than 2^53 cells (the count is rounded above that). Work grows with the returned series and the page size, never with the offset or the number of cells. The calculation avoids Cartesian expansion. A key without `+` has one cell, which a successful result returned, and a key with every cell missing still fails as `no_data` or `no_data_in_range`, so neither changes. `last_n_observations` selects after the computation and never empties a series, so it never produces an entry.
 
 Rejected:
 - Rendering the miss through the `notice` slot: a list with a reason per series is data the caller acts on, and the structured channel needs it as fields.
@@ -715,7 +770,7 @@ Rejected:
 
 The SDMX 2.1 availability constraint states its time coverage in two annotations, `time_period_start` and `time_period_end` (its cube region carries no `TimeRange`), and they bound a half-open interval: the start is the first day of the earliest period, the end the day after the latest one closes. `WEO` `USA.NGDP_RPCH.A` publishes 1980–2031 under `1980-01-01` and `2032-01-01`; `CPI` `USA.CPI._T.IX.M` ends at `2026-M09` under `2026-10-01`; `CCI`'s one-observation daily series `G001.SLT_MM.WORLD.D` (`2025-02-18`) reads `2025-02-18` and `2025-02-19`. Relayed verbatim, the end read as a period with data, and as `start_period` it selected nothing: `WEO` `USA.NGDP_RPCH.A` from `2032-01-01` failed as `no_data_in_range`.
 
-Both bounds are now read as calendar days: the start as published, the end moved back one day, so `time_period_end` is the last day with data, inclusive (`2031-12-31`), in the `YYYY-MM-DD` form the start already had. An annotation that is absent or names no calendar day is null rather than its raw text. Every surface that carries the range reads the same values: `imf_get_database` with `available_only` on both channels, and `imf_query_dataset`'s `no_data` message, recovery hint, `data.availability`, and `data.dataflow_availability`. As `end_period` the two ends select the same rows; as `start_period` the inclusive one reaches the last period of every series that ends on that day.
+Both bounds are now read as calendar days: the start as published, the end moved back one day, so `time_period_end` is the last day with data, inclusive (`2031-12-31`), in the `YYYY-MM-DD` form the start already had. An annotation that is absent or names no calendar day is null rather than its raw text. Every surface that carries the range reads the same values: `imf_get_database` with `available_only` on both channels, and `imf_query_dataset`'s `no_data` message, `data.availability`, and `data.dataflow_availability`. As `end_period` the two ends select the same rows; as `start_period` the inclusive one reaches the last period of every series that ends on that day.
 
 Rejected:
 - A period label per frequency (`2031`, `2026-Q3`): one constraint spans every frequency a dataflow publishes (`CPI` reports `A`, `Q`, and `M` under one end, and their latest periods differ), so a label would take a constraint request per frequency. A date names the edge for all of them and is already an accepted bound.
@@ -732,7 +787,7 @@ A staged result, from an automatic spill or `output_mode: "canvas"`, now carries
 - `observations` holds the first 100 rows in result order and ends before the first row of a series the list leaves out. Every inline row has its entry, and the rows stay a prefix of the order (decision 9).
 - When the preview omits series, the guidance supplies SQL for retrieving their full attributes in a stable order.
 
-Every series stays reachable through the observation table. The companion lookup table identifies every distinct dimension/code pair on the canvas.
+Every series stays reachable through the observation table. The companion lookup table identifies every distinct dimension/code pair in the staged selection.
 
 Rejected:
 - Cutting the list only when it cannot fit and filling observations to the remaining budget: it keeps a character budget on the staged path, and rows past the 20th series would carry no unit on either channel.
@@ -753,13 +808,15 @@ Rejected:
 
 The same key and quarter reads 56.324999742331 from `COFER_2025_OCT_VINTAGE` and 56.9453430175781 from `COFER`, and the release dates and the dataset's note identify the release and can explain the revision. The IMF publishes `PUBLICATION_DATE` and `UPDATE_DATE` as dataset attributes, and on some dataflows an English `METHODOLOGY_NOTES`, so every result returns them: `publication_date` and `update_date` always, as published and null where the dataflow publishes none, and `dataset_methodology_notes` with `include_methodology_notes`, null when the dataset has no note of its own. WEO's per-series `methodology_notes` stays as it was.
 
-All three come from the data response itself, so they describe the release the observations came from. The portal sends dataset attributes only when the request names them. `attributes=` lists every id in the structure's attribute list, plus the release attributes the structure attaches to the dataset (`metadataAttributeUsages` with `attributeRelationship.none`), the note only on request. The cached structure keeps both id lists, under cache keys versioned so an older entry without them is never read. A structure that attaches none of them keeps the request it always had, and WEO keeps `attributes=all`.
+All three come from the data response itself, so they describe the release the observations came from. The portal sends dataset attributes only when the request names them. `attributes=` lists every id in the structure's attribute list, plus the release attributes the structure attaches to the dataset (`metadataAttributeUsages` with `attributeRelationship.none`), plus `METHODOLOGY_NOTES` on request when declared at dataset level or on `COUNTRY` alone. The cached structure keeps both id lists, under cache keys versioned so an older entry without them is never read. A structure that attaches none of them keeps the request it always had, and WEO keeps `attributes=all`.
 
 A list replaces the attributes the portal sends by default, which is why it names the structure's own too: leaving one out drops the null cells that show a `lastNObservations` answer counted padding toward N (decision 22).
 
-The portal answers HTTP 400 to an id its current structure lacks, and structures are cached for a day. When it refuses the list, the request is sent once more without it: the observations are the query's own, the dates and note are null, and `notice` says the release metadata could not be read, so that null is unknown rather than unpublished. A key too long for the portal still fails as `key_too_long` with no second request. No query makes another upstream request except that one.
+The portal answers HTTP 400 to an id its current structure lacks, and structures are cached for a day. When it refuses the list, the request is sent once more without it: the observations are the query's own, the dates and note are null, and `notice` says the release metadata could not be read, so that null is unknown rather than unpublished. A key too long for the portal still fails as `key_too_long` with no second request.
 
-The note is the only entry of a `[{"en": "…"}]` cell (a cell with more than one reads as null), which WEO's literal text reader cannot read, so the dataset note has its own reader in `src/services/imf-sdmx/release-metadata.ts`. The note never becomes a staged column: it would repeat on every row.
+A dataset or country note uses a single localized entry `[{"en": "…"}]`. Its attachment determines whether it belongs in `dataset_methodology_notes` or the country map. Neither is repeated on every staged observation. A refused metadata request or failed group recovery makes missing notes uncertain. Check `notice` and `unresolved_attributes`.
+
+WEO and its vintages use `attributes=all`. The decoder retains literal `COUNTRY` + `INDICATOR` text. `general_government_coverage` is available without opting in. With `include_methodology_notes=true`, the series can also include `debt_instruments`, `debt_valuation`, `accounting_basis`, `methodology_manual`, `reporting_year`, `historical_data_source`, `projection_basis`, `chain_weighted`, `harmonized_prices`, `employment_type`, `oil_trade_coverage` and `primary_domestic_currency`. These fields and coverage are omitted where unpublished.
 
 Rejected:
 - A separate cached request for the dataset's attributes: its dates can be an hour older than the values, and it needs its own timeout, cache and failure notice.
@@ -774,12 +831,12 @@ Rejected:
 - **No `IFS` monolithic database.** The legacy IFS (exchange rates, reserves, money, prices, interest rates in one cube) no longer exists on `api.imf.org`. Equivalent data exists in component databases: `ER`, `IL`, `CPI`, `MFS_*`. Agents migrating from legacy IMF client code will need to update their database codes.
 - **Empty series on bad keys.** A dimension key with unknown codes returns HTTP 200 with an empty dataset (`series` absent from the dataset) rather than a 4xx error, and matching is case- and whitespace-sensitive. Codes are therefore resolved against the DSD codelists before the request (decision 20): an unknown code fails as `invalid_key_code`, a `*` inside a `+` list as `wildcard_in_code_list`, and an empty key segment — including one whose `+` members are all blank — as `empty_key_segment`, rather than being sent and misreported. A code at a position whose codelist resolved empty is sent unchecked, so an unknown one there still comes back as `no_data` with availability context.
 - **Shared DSDs list every flow that references them.** A `?references=all` DSD payload carries each dataflow sharing the structure, in an order the portal does not hold stable — `DSD_GFS` has returned different flows first across requests. Nothing on the payload marks which flow was asked for, so a flow's own identity (`name`, `version`, `agencyId`, `description`) is taken from the dataflow catalog entry, never from the structure payload's flow list.
-- **WEO forecast vs. historical.** WEO observations mix historical actuals and projections in a single series. The API does not flag which observations are projections vs. actuals; the `DERIVATION_TYPE` observation attribute carries this when present.
+- **WEO mixes actuals and projections.** Consult `latest_actual_annual_data` where supplied. The last observation can be a projection.
 - **SDMX 3.0 rate limits.** IMF has not published explicit rate limits for the SDMX 3.0 portal. Live testing showed no rate limiting on sequential requests, but large multi-country queries can be slow (2–10 seconds). Each request has a 30-second timeout and up to 3 retries with exponential backoff, and every request a call makes, retries included, shares one 45-second budget (decision 30); an HTTP 429 fails as `rate_limited`.
-- **Some dataflows declare a unit and ship no value for it.** Both attachment levels are decoded (decision 16), but a structure can declare `UNIT`, leave its `values` empty and omit `dimensionGroupAttributes` altogether — `CPI` does this for every key shape, as do `QNEA`, `MFS_*`, `IRFCL` and a long tail, and `AEA` does the same for its series attribute. `unit` is `null` there because the portal carries nothing to report, not because the decode misses it. 59 of the 164 flows that declare a dimension-group unit actually populate it.
-- **A `+` key suppresses dimension-group attributes upstream; the values are recovered by a second request.** When a key combines codes with `+` on the very dimension a group is declared against and no position uses `*`, the portal ships that group's definition with empty `values` — `WEO`'s `USA.NGDP_RPCH+NGDPD.A`, which also omits `dataSets[0].dimensionGroupAttributes` altogether, and `PPI`'s `USA.PPI.POP_PCH_PT+IX.A`, which keeps the block and files only other groups' rows in it. A `+` on any other dimension is unaffected (`USA+GBR.NGDP_RPCH.A` resolves normally), and so is a key with no `+` at all. The response cannot be repaired after the fact, so a probe request recovers the values (decision 17) and both key shapes report the same unit; when the probe fails, `unresolved_attributes` says so. The dataflows that declare a unit and publish none return the identical empty group for every key, so the probe is gated on the `+` as well and never fires for them.
-- **`startPeriod` and `endPeriod` are ignored by the portal.** They are sent, and the response carries every observation the key has — `USA.NGDP_RPCH.A?startPeriod=2023&endPeriod=2023` returns all 52. The range filter is applied locally as a result, and a period bound cannot be used to make an upstream request smaller.
-- **`lastNObservations` counts null padding and ignores the period bounds.** `JPN.CPI._T.IX.M?lastNObservations=865` returns 5 padding rows before its 860 real ones, and a series ending in padding (`JAM.CPI._T.IX.M`) answers N=1 with its padding row alone. Combined with `endPeriod`, it still returns the last N of the whole series, and 2^31 − 1 draws HTTP 403. `last_n_observations` therefore forwards it only without a period bound, and re-fetches in full when a series came back with N cells, padding among them (decision 22).
+- **Some dataflows declare a unit and ship no value for it.** Series, group and agreeing observation values are checked (decisions 15–16), but a structure can declare `UNIT`, leave its `values` empty and omit `dimensionGroupAttributes` altogether — `CPI` does this for every key shape, as do `QNEA`, `MFS_*`, `IRFCL` and a long tail, and `AEA` does the same for its series attribute. `unit` is `null` there because the portal carries nothing to report, not because the decode misses it. 59 of the 164 flows that declare a dimension-group unit actually populate it.
+- **A `+` key suppresses dimension-group attributes upstream; the values are recovered by a second request.** When a key combines codes with `+` on the very dimension a group is declared against and no position uses `*`, the portal ships that group's definition with empty `values` — `WEO`'s `USA.NGDP_RPCH+NGDPD.A`, which also omits `dataSets[0].dimensionGroupAttributes` altogether, and `PPI`'s `USA.PPI.POP_PCH_PT+IX.A`, which keeps the block and files only other groups' rows in it. A `+` on any other dimension is unaffected (`USA+GBR.NGDP_RPCH.A` resolves normally), and so is a key with no `+` at all. The response cannot be repaired after the fact, so a probe request recovers the values (decision 17) and both key shapes report the same unit; when the probe fails, `unresolved_attributes` says so.
+- **Time filters.** The portal ignores legacy `startPeriod` and `endPeriod`. The server uses a widened `c[TIME_PERIOD]` and filters locally (decision 9). Empty windows and partial comparisons can require history reads (decisions 10 and 28).
+- **`lastNObservations` counts padding.** If padding can hide rows the server repeats without N. It omits N for an end bound or values above 2,147,483,646 (decision 22).
 
 ---
 
@@ -799,9 +856,12 @@ No authentication required. No API key header needed.
 |:----------|:-------------|:--------|
 | List all dataflows | `GET /structure/dataflow` | `/structure/dataflow` |
 | Get datastructure + codelists | `GET /structure/datastructure/{agency}/{dsd_id}/{version}?references=all` | `/structure/datastructure/IMF.RES/DSD_WEO/9.0.0?references=all` |
-| Data query | `GET /data/dataflow/{agency}/{flow_id}/{version}/{key}?startPeriod=&endPeriod=` | `/data/dataflow/IMF.RES/WEO/9.0.0/USA.NGDP_RPCH.A?startPeriod=2018&endPeriod=2026` |
+| Data query, 2019–2021 | `GET /data/dataflow/{agency}/{flow_id}/{version}/{key}` with `c[TIME_PERIOD]` | `/data/dataflow/IMF.RES/WEO/9.0.0/USA.NGDP_RPCH.A?attributes=all&c%5BTIME_PERIOD%5D=ge%3A2018-12-26%2Ble%3A2022-01-06` |
 | Data query, each series' last N | `GET /data/dataflow/{agency}/{flow_id}/{version}/{key}?lastNObservations={n}` | `/data/dataflow/IMF.STA/CPI/5.0.0/*.CPI._T.YOY_PCH_PA_PT.M?lastNObservations=1` |
 | Availability constraint (SDMX 2.1 base) | `GET /availableconstraint/{agency},{flow_id},{version}/{key}` — empty `{key}` for the dataflow-wide form (decision 19) | `/availableconstraint/IMF.SPR,GPT,1.0.1/` |
+| Indicator index | `GET /structure/datastructure/*/*/*` and `GET /structure/codelist/*/*/*?detail=allstubs` | Batch reads at `/structure/conceptscheme/*/{ids}/*` and `/structure/codelist/*/{ids}/{version}` |
+| Active commitments | `GET https://www.imf.org/external/np/fin/tad/extarr11.aspx` | `?memberKey1=ZZZZ&date1key=2025-12-31&tsvflag=Y` |
+| Member history | `GET https://www.imf.org/external/np/fin/tad/extarr2.aspx` | `?memberKey1=30&date1Key=2025-12-31&tsvflag=Y` (Argentina) |
 
 ### Key Database Reference
 
@@ -829,7 +889,7 @@ No authentication required. No API key header needed.
 - `*` inside a `+` list is ignored: `USA+*.NGDP_RPCH.A` returns USA alone (1 series, where `*.NGDP_RPCH.A` returns 210)
 - Codes are case- and whitespace-sensitive upstream: `usa`, ` USA`, and `US` each return HTTP 200 with zero series. The server resolves codes against the codelist before sending (decision 20)
 - Economy codes are **ISO 3-letter** (USA, GBR, DEU, JPN, CHN, …) except in `REF_AREA` and `COUNTERPART_AREA`, which take 2-letter codes (decision 5)
-- Frequency codes with data anywhere in the catalog: `A` = annual (`2023`), `S` = semi-annual (`2023-S1`), `Q` = quarterly (`2023-Q1`), `M` = monthly (`2023-M01`), `D` = daily (`2023-01-05`). `CL_FREQ` enumerates more (`W`, `H`, `B`, …); no dataflow publishes them
+- Supported frequencies include `A` (annual), `S` (semiannual), `Q` (quarterly), `M` (monthly), `W` (ISO weekly) and `D` (daily). Check the selected flow’s coverage.
 
 ### Response Shape (Compact SDMX-JSON)
 
@@ -844,8 +904,7 @@ No authentication required. No API key header needed.
           "attributes": [null, null, null, "9/30/2025"],
           "observations": {
             "0": ["-0.257"],
-            "1": ["2.537"],
-            ...
+            "1": ["2.537"]
           }
         }
       }
@@ -858,7 +917,7 @@ No authentication required. No API key header needed.
           { "id": "FREQUENCY", "values": [{ "id": "A", "name": "Annual" }] }
         ],
         "observation": [
-          { "id": "TIME_PERIOD", "values": [{ "id": "1980" }, { "id": "1981" }, ...] }
+          { "id": "TIME_PERIOD", "values": [{ "id": "1980" }, { "id": "1981" }] }
         ]
       }
     }]
@@ -866,7 +925,7 @@ No authentication required. No API key header needed.
 }
 ```
 
-**Decoding observations:** Series key `"0:0:0"` = indices into each series dimension's `values` array. Observation key `"0"` = index into `structures[0].dimensions.observation[0].values` → time label. Observation value `["-0.257"]` = `[OBS_VALUE, ...attribute_values]` (attribute order from `structures[0].attributes.observation`). An attribute cell is an index into its definition's `values` when the definition has them (a JSON number, as `DERIVATION_TYPE`'s `0`) and the literal itself when it does not; `STATUS` ships uncoded, so `ER`'s `[null, null, 0, "T"]` carries status `T` (decision 21). Arrays can stop short of the last attribute, which then reads as absent.
+**Decoding observations:** Series key `"0:0:0"` = indices into each series dimension's `values` array. Observation key `"0"` = index into `structures[0].dimensions.observation[0].values` → time label. Each row starts with one cell per `measures.observation` entry, defaulting to one measure, then the attribute cells (attribute order from `structures[0].attributes.observation`). An attribute cell is an index into its definition's `values` when the definition has them (a JSON number, as `DERIVATION_TYPE`'s `0`) and the literal itself when it does not; `STATUS` ships uncoded, so `ER`'s `[null, null, 0, "T"]` carries status `T` (decision 21). Arrays can stop short of the last attribute, which then reads as absent.
 
 **Decoding dataset attributes:** a dataset-level attribute is on neither a series nor an observation: `dataSets[0].attributes` holds one cell per entry of `structures[0].attributes.dataSet`, positional as a series' row is, and the portal sends it only when the request's `attributes=` names the attribute. `PUBLICATION_DATE` and `UPDATE_DATE` are literal strings, kept as published; `METHODOLOGY_NOTES` is a one-entry list of `{ "en": "…" }` (decision 34). A cell the response does not define or leaves null reads as null.
 
@@ -881,7 +940,7 @@ No authentication required. No API key header needed.
 | `decimals` | `DECIMALS_DISPLAYED`, `DECIMALS`, `DECIMAL_DISPLAYED` | `NA_MAIN` (`DECIMALS`), `PCPS` (`DECIMAL_DISPLAYED`) |
 | `reference_period` | `COMMON_REFERENCE_PERIOD`, `REFERENCE_PERIOD`, `REFERENCE_PERIOD_REPORTED` | `PPI`, `PI`, `PI_WCA`, `ITG`, `LS` (`REFERENCE_PERIOD`); `QNEA`, `ANEA` (`REFERENCE_PERIOD_REPORTED`) |
 
-`PRECISION` (205 structures) and `SDG`'s `UNIT_MULT` attach to the observation, not the series, so they never appear in the list these indices are taken against. No dataflow declares two spellings of one concept, so the precedence order is a tie-break that does not fire today. `reference_period` is read from the series row only (decision 29); the observation's own `REFERENCE_PERIOD` (`CPI`, `GS_LEPM`) is a separate observation attribute, resolved the way `STATUS` is.
+`PRECISION` (205 structures) and `SDG`'s `UNIT_MULT` attach to the observation, not the series, so they never appear in the list these indices are taken against. Observation-level scale and unit can supply missing series values by consensus (decision 15). `reference_period` is read from the series row only (decision 29); the observation's own `REFERENCE_PERIOD` (`CPI`, `GS_LEPM`) is a separate observation attribute, resolved the way `STATUS` is.
 
 **Decoding dimension-group attributes.** An attribute whose DSD relationship names a proper subset of the series-key dimensions is not on any series' row. It sits in `structures[0].attributes.dimensionGroup`, and its values in `dataSets[0].dimensionGroupAttributes`, keyed by a partial dimension key:
 
@@ -914,7 +973,7 @@ Keys filed under different relationships share one map, so the mask alone does n
 | `scale` | `SCALE`, `UNIT_MULT` | 0 | — |
 | `decimals` | `DECIMALS_DISPLAYED`, `DECIMALS`, `DECIMAL_DISPLAYED` | 0 | — |
 
-The bucket carries far more than the three decoded concepts — `TRANSFORMATION` (143 flows), `SECTOR` (84), `ACCOUNTING_ENTRY` (69), `INDEX_TYPE` (54), `VALUATION` (52) and a long tail — none of which the tool surfaces.
+Other dimension-group attributes include `TRANSFORMATION`, `SECTOR`, `ACCOUNTING_ENTRY`, `INDEX_TYPE` and `VALUATION`. WEO exposes its fiscal `VALUATION` as `accounting_basis` on request (decision 34).
 
 ### Error Patterns
 
@@ -922,8 +981,9 @@ The bucket carries far more than the three decoded concepts — `TRANSFORMATION`
 |:----------|:-----|:-----|
 | Unknown dataflow | 404 | `{ "statusCode": 404, "message": "Resource not found" }` |
 | Bad dimension key (unknown code) | 200 | Empty dataset — `dataSets[0]` has no `series` key |
-| No data for valid key + time range | 200 | Empty dataset — `dataSets[0]` has `dimensionGroupAttributes` but no `series` |
+| No observations survive a requested range | 200 with a usable dataset | Check full history to distinguish `no_data_in_range` from `no_data` (decision 10) |
 | Invalid SDMX path structure | 404 | `{ "statusCode": 404, "message": "Resource not found" }` |
+| Empty data response body | 204 | Unusable data response. An empty selection still needs an SDMX dataset. |
 | Catalog or data answer with no SDMX content, such as `{"errors":[…]}`, `null`, or a response whose `structures` is empty | 200 | An upstream failure, never an empty result: `dataflow_list_unavailable` or `data_unavailable`, retried (decision 30). A dataset that only lacks its `series` is the empty dataset above |
 | Availability constraint without a `series_count` annotation | 200 | Establishes no coverage: `no_data` says coverage could not be checked (decision 14) |
 | `attributes=` naming an id the structure lacks | 400 | JSON body, e.g. `'NOT_AN_ATTRIBUTE' attributeId cannot be found in dsd`; the request is repeated once without the list (decision 34) |

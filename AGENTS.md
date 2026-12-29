@@ -2,9 +2,9 @@
 
 **Server:** imf-mcp-server
 **Version:** 0.6.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,11 +13,11 @@
 
 ## Server Overview
 
-**imf-mcp-server** wraps the IMF SDMX 3.0 public portal. No API key required.
+**imf-mcp-server** queries the IMF SDMX portal and IMF Financial Data lending reports. No API key required.
 
-**Surface area:** 6 tools, 1 resource, 0 prompts, plus the published agent skill `imf-guide` (`skill://imf-guide/SKILL.md`).
+**Surface area:** 7 tools, 1 resource, 0 prompts, plus the published agent skill `imf-guide` (`skill://imf-guide/SKILL.md`).
 
-**Workflow:** `imf_list_databases` → `imf_get_database` → `imf_query_dataset`. Large result sets spill to DataCanvas — `imf_dataframe_describe` then `imf_dataframe_query` for SQL access.
+**Workflow:** `imf_list_databases` → `imf_get_database` → `imf_query_dataset`. Large result sets spill to DataCanvas — `imf_dataframe_describe` then `imf_dataframe_query` for SQL access. `imf_get_lending_arrangements` reads an independent month-end report from IMF Financial Data.
 
 **Key constraints:**
 - Economy codes depend on the dimension: ISO 3-letter on `COUNTRY`, `COUNTERPART_COUNTRY` and `JURISDICTION` (USA, GBR, DEU — not US, GB, DE), 2-letter on `REF_AREA` and `COUNTERPART_AREA` (`NA_MAIN`, `SDG`). The codelist is the authority
@@ -272,8 +272,13 @@ src/
   services/
     canvas/
       canvas-accessor.ts               # DataCanvas instance accessor (setCanvas / getCanvas)
+    imf-finance/
+      imf-finance-service.ts           # Dated active commitments and member histories
+      lending-report.ts                # Report parser and SDR conversion
     imf-sdmx/
-      imf-sdmx-service.ts              # IMF SDMX 3.0 API client — dataflows, DSD, data fetch
+      imf-sdmx-service.ts              # IMF SDMX 3.0 data and structures, 2.1 availability
+      indicator-index.ts               # Versioned indicator codelists for catalog searches
+      observation-measures.ts          # Numeric, text and multi-measure observations
       release-metadata.ts               # attributes= list and readers for a dataset's release dates and note
       time-period.ts                    # Period labels → date spans, result order, constraint time range
       types.ts                          # Domain types for dataflows and observations
@@ -284,9 +289,10 @@ src/
     missing-series.ts                   # paged missing_series for a + key, and its content[] table
     optional-input.ts                   # blank-as-unset preprocess wrappers
     tools/definitions/
-      imf-list-databases.tool.ts       # List dataflows, paged, with optional filter
-      imf-get-database.tool.ts         # Fetch DSD — dimension list and codelists
+      imf-list-databases.tool.ts       # Filter the catalog and search published indicators
+      imf-get-database.tool.ts         # Discover dimensions, definitions, hierarchies and scoped coverage
       imf-query-dataset.tool.ts        # Query by key + time range; spills to canvas
+      imf-get-lending-arrangements.tool.ts # Active commitments or one member’s history
       imf-dataframe-describe.tool.ts   # List canvas tables and schema
       imf-dataframe-query.tool.ts      # SQL SELECT on staged canvas tables
       imf-dataframe-drop.tool.ts       # Opt-in table/view cleanup on a canvas
@@ -383,7 +389,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks for `package.json` author, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, and the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Checks `package.json` author, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, and one `@opentelemetry/api` version for the framework and OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -458,7 +464,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod fields have `.describe()` and use JSON Schema types. An input transform lists as its input type. Output transforms are unsupported.
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: guard empty inner values from form clients (`if (input.obj?.field && ...)`). On read-only tools the framework treats a rejected optional `''` as unset. Use `src/mcp-server/optional-input.ts` for blank form values on writes or where whitespace, empty strings accepted by the schema, and typed form values need normalization before parsing.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

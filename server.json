@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/imf-mcp-server",
-  "description": "Query IMF SDMX 3.0 macroeconomic dataflows — WEO, BOP, CPI, exchange rates, 190 countries.",
+  "description": "IMF lending arrangements and SDMX 3.0 data for 190 countries, including WEO, BOP, CPI and FX.",
   "repository": {
     "url": "https://github.com/cyanheads/imf-mcp-server",
     "source": "github"

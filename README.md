@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/imf-mcp-server</h1>
-  <p><b>Query IMF SDMX 3.0 macroeconomic data — 100+ dataflows across 190 countries, WEO projections, BOP, CPI, exchange rates, and national accounts via MCP. STDIO or Streamable HTTP.</b>
-  <div>6 Tools • 1 Resource • 1 Skill</div>
+  <p><b>Query IMF lending arrangements and 100+ SDMX 3.0 dataflows across 190 countries, including WEO projections, BOP, CPI, exchange rates and national accounts. STDIO or Streamable HTTP.</b>
+  <div>7 Tools • 1 Resource • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/imf-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/imf-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/imf-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/imf-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/imf-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/imf-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,15 +29,16 @@
 
 ## Overview
 
-IMF macroeconomic data across 190 countries: World Economic Outlook projections, balance of payments, CPI, exchange rates, national accounts, and 100+ dataflows in all. Browse the catalog, resolve dimension codes, query time series, and run SQL over large multi-country results. No API key required.
+Search IMF indicators across 100+ dataflows covering 190 countries. Check which series a country publishes, query observations and projections, or join results in SQL. For IMF programs, look up active lending commitments or a member’s full arrangement history. No API key required.
 
 ### Tools
 
 | Tool | Description |
 |:-----|:------------|
-| `imf_list_databases` | List IMF SDMX dataflows, with an optional word filter |
-| `imf_get_database` | Fetch a dataflow's dimensions and codelists to resolve terms to SDMX codes |
+| `imf_list_databases` | Search the catalog by dataflow or published indicator |
+| `imf_get_database` | Look up dimension codes, definitions, hierarchies and coverage for a key |
 | `imf_query_dataset` | Query a dataflow by dimension key over a time range |
+| `imf_get_lending_arrangements` | Read active IMF commitments or one member’s lending history |
 | `imf_dataframe_describe` | List DataCanvas tables and columns staged by `imf_query_dataset` |
 | `imf_dataframe_query` | Run a read-only SQL SELECT across staged DataCanvas tables |
 | `imf_dataframe_drop` | Remove one staged table or view; disabled by default |
@@ -58,7 +59,9 @@ IMF macroeconomic data across 190 countries: World Economic Outlook projections,
 
 ### `imf_list_databases` <sub>tool</sub>
 
-- `filter` keeps dataflows whose ID, name, or description contains every word (split on spaces and commas, case-insensitive); vintage snapshots such as `WEO_2025_OCT_VINTAGE` are excluded unless `include_vintages=true`
+- `filter` searches the dataflow ID, name and description. `indicator_filter` searches indicator IDs and names. Combine them to require both. Vintage snapshots such as `WEO_2025_OCT_VINTAGE` require `include_vintages=true`.
+- Each word must match. Filters split on whitespace and commas, fold case, accents and curly quotes, and also match hyphenated words in labels and descriptions without the hyphen.
+- Try `{"indicator_filter":"remittances"}`. Each match identifies `indicator_dimension` and previews up to five codes. For the full published list, pass that dimension as `dimension_id` to `imf_get_database` with `available_only=true` and the same words in `codelist_filter`. If `indicator_verified` is false, coverage is unknown and the published count is absent. Use `filter` for flows without an indicator dimension, including CPI.
 - Paged with `limit` (default 50) and `offset`; a page holds at most 1,000, and a larger `limit` returns 1,000 and echoes `requested_limit`/`applied_limit`. `total_count` and `returned_count` report the match and page sizes. Entries are ordered by ID, agency and version across cache refreshes.
 - Descriptions are cut to 200 characters; `imf_get_database` returns the full text
 
@@ -68,18 +71,30 @@ IMF macroeconomic data across 190 countries: World Economic Outlook projections,
 
 - Resolves terms to SDMX dimension codes (economies are ISO 3-letter in a `COUNTRY` dimension, `USA` not `US`, and 2-letter in a `REF_AREA` one, as in `NA_MAIN` and `SDG`) and returns `key_format`, the dot-separated dimension order `imf_query_dataset` requires
 - Codelist previews hold 50 entries; set `dimension_id` to page one dimension with `limit`/`offset` (at most 5,250 per page, `next_offset` names the rest), and `codelist_filter` to keep codes whose ID or name contains every word
-- `available_only=true` pages only the codes the dataflow publishes, with series count and the first and last day with data (`time_period_end` is inclusive); `agency_id`/`version` are auto-detected when omitted
+- `available_only=true` limits codes to published series and reports the series count and inclusive coverage dates. Supplying a `key` turns this on for that selection. For example, `{"dataflow_id":"BOP","key":"EGY.*.*.*.Q"}` shows Egypt’s quarterly coverage. Codes listed under different dimensions may still have no series together. The server resolves `agency_id` and `version` when omitted.
+- With `dimension_id`, set `include_definitions=true` for full English definitions where they differ from the name. The same option applies to hierarchy nodes. Filters still search only IDs and names.
 - With `dimension_id`, use `hierarchies` to discover membership and presentation trees. Pass a returned hierarchy reference as `hierarchy_id` and page its nodes with `limit` and `offset`, at most 5,250 per page.
 
 ---
 
 ### `imf_query_dataset` <sub>tool</sub>
 
-- Dot-separated key in DSD order, where `+` combines codes at a position and `*` matches all of them; codes and `dataflow_id` are case-insensitive. `start_period`/`end_period` accept `YYYY`, `YYYY-SN`, `YYYY-QN`, `YYYY-MM`, or `YYYY-MM-DD`, and `last_n_observations` (any whole number from 1) keeps each series' last N observations
-- Joined whole keys that form an exact grid can be queried together. Send sparse combinations as separate calls. A country code in the wrong ISO form suggests its counterpart when the dimension lists it: `US` → `USA` on `COUNTRY`, `USA` → `US` on `REF_AREA`.
-- Results include observation values, statuses, reference periods where published, series attributes and `code_labels` for the dimensions in each key. Every result carries the dataflow's `publication_date` and `update_date` (null where the IMF publishes none), also as staged columns. WEO results add each series’ last actual period, base year and country update date. Set `include_methodology_notes` to request the IMF’s full notes: `dataset_methodology_notes` for the dataset, where it has one, and WEO's note on each series.
+- Use a dot-separated key in DSD order. `+` combines codes at one position and `*` matches all codes there. Codes and `dataflow_id` are case-insensitive.
+- `start_period` and `end_period` include any overlapping period. Use `YYYY`, `YYYY-SN`, `YYYY-QN`, `YYYY-MM`, `YYYY-MNN`, `YYYY-Wnn` (ISO Monday through Sunday) or `YYYY-MM-DD`. `last_n_observations` keeps the last N observations per series inside the window, for any positive integer N.
+- Joined whole keys that form an exact grid can be queried together. Send sparse combinations as separate calls. A country code in the wrong ISO form suggests its counterpart when the dimension lists it: `US` → `USA` on `COUNTRY`, `USA` → `US` on `REF_AREA`. Invalid economy and group codes can also suggest IMF counterparts such as `G119` for the G7.
+- Results include statuses, reference periods where published, series attributes and `code_labels`. Numeric `value` is in base units, including USD for `AI_HUB_AI_INVESTMENT`. A text observation has `value: null` and `text_value`. `additional_measures` preserves other measures by ID, as JSON text in the staged column.
+- `publication_date` and `update_date` identify the release where published and are also staged columns. WEO adds each series’ last actual period, base year, country update date and `general_government_coverage` where available. Check coverage before comparing debt ratios.
+- Set `include_methodology_notes=true` for the dataset note, WEO series notes and methodology fields, or `country_methodology_notes` on QNEA and ANEA. Country notes appear once per selected country, including for staged results.
 - Large results stage automatically with DataCanvas. `output_mode: "canvas"` forces staging. The preview covers the first 20 series and up to 100 observations. `table_name` holds all observations and `codes_table_name` identifies their label lookup. Without DataCanvas, or at capacity on an automatic call without `canvas_id`, the full selection returns inline.
-- Key and range errors are `invalid_key_code` (with the nearest valid codes), `wildcard_in_code_list`, `key_too_long`, `no_data`, and `no_data_in_range`; a `+` key that partly returns lists the rest in `missing_series` (20 by default; `missing_series_limit` up to 5,000 and `missing_series_offset` page it, and `missing_series_next_offset` names the next page). Canvas errors are `canvas_not_found` (an expired `canvas_id`: omit it to stage onto a fresh canvas) and `canvas_capacity_exhausted` (`output_mode: "canvas"` at the canvas cap, retryable). Upstream failures are `data_unavailable` (a 5xx, an unreachable portal, or a 200 answer without SDMX data) and `rate_limited`, both retryable within a 45-second call budget
+- Key and range errors are `invalid_key_code` (with the nearest valid codes), `wildcard_in_code_list`, `key_too_long`, `no_data`, and `no_data_in_range`; a `+` key that partly returns lists the rest in `missing_series` (20 by default; `missing_series_limit` up to 5,000 and `missing_series_offset` page it, and `missing_series_next_offset` names the next page). If history could not be checked, a missing series has reason `not_checked`. Canvas errors are `canvas_not_found` (an expired `canvas_id`: omit it to stage onto a fresh canvas) and `canvas_capacity_exhausted` (`output_mode: "canvas"` at the canvas cap, retryable). Upstream failures are `data_unavailable` (a 5xx, an unreachable portal, or a 200 answer without SDMX data) and `rate_limited`, both retryable within a 45-second call budget.
+
+---
+
+### `imf_get_lending_arrangements` <sub>tool</sub>
+
+- Omit `country` for all active commitments or pass a member code such as `ARG` for its history. Optional `as_of` accepts `YYYY-MM-DD`. Read the month-end in the answer. For example, `2026-12-15` selects November 30.
+- Amounts are in SDRs. Active rows report undrawn balances and repeat the member’s outstanding credit for that account. Count that balance once per member and account. History rows report amounts drawn and outstanding by arrangement. Supplements belong to their parent and are excluded from `count`.
+- The server caches each report for 24 hours. For outstanding credit over time, query the `FA` dataflow.
 
 ---
 
@@ -95,6 +110,7 @@ IMF macroeconomic data across 190 countries: World Economic Outlook projections,
 
 - One read-only SQL `SELECT` per call; a leading `WITH … SELECT` is accepted, DML and DDL are rejected
 - `row_count` is the number of rows returned. `truncated: true` means the canvas row limit (default 10,000) omitted rows. Page with a stable `ORDER BY` and `LIMIT`/`OFFSET`. Full cell values are available on both output surfaces.
+- Give columns distinct aliases if generated names collide. `json_serialize_plan` is unavailable. For `histogram` and `histogram_values`, use the staged table name directly or a string such as `'main.t'`. Pass catalog-qualified names as identifiers.
 - Not listed when `CANVAS_PROVIDER_TYPE=none`
 
 ---
@@ -118,7 +134,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 IMF-specific:
 
-- Keyless access to the public IMF SDMX 3.0 portal
+- Keyless access to the public IMF SDMX portal and IMF Financial Data
 - Typed SDMX 3.0 client that validates the key's dimension count against the DSD before each query
 - Dataflow catalog and availability constraints cached in-session
 - DuckDB-backed DataCanvas spill for large multi-country or long time-range results
@@ -214,7 +230,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API key required.
 
 ### Installation
@@ -251,7 +267,7 @@ cp .env.example .env
 | `CANVAS_PROVIDER_TYPE` | DataCanvas spill and the dataframe tools. `none` disables both. | `duckdb` |
 | `IMF_ENABLE_DATAFRAME_DROP` | Register `imf_dataframe_drop`. | `false` |
 | `IMF_CLAMP_LIMITS` | Reduce a count input above its cap to the cap and say so. `false` rejects it and advertises the cap as the schema maximum. | `true` |
-| `IMF_BASE_URL` | IMF SDMX 3.0 base URL. | `https://api.imf.org/external/sdmx/3.0` |
+| `IMF_BASE_URL` | IMF SDMX 3.0 base URL. Lending reports use `www.imf.org` independently. | `https://api.imf.org/external/sdmx/3.0` |
 | `IMF_REQUEST_TIMEOUT_MS` | Per-request timeout in milliseconds (integer, 1–2147483647). | `30000` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for HTTP server. | `3010` |
@@ -311,6 +327,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/mcp-server/resources/definitions/` | Resource definitions (`*.resource.ts`). |
 | `src/services/canvas/` | DataCanvas accessor — wraps the framework canvas instance. |
 | `src/services/imf-sdmx/` | IMF SDMX 3.0 API client — dataflow catalog, DSD fetching, data queries. |
+| `src/services/imf-finance/` | Lending reports, member codes and SDR conversion. |
 | `skills/` | The published `imf-guide` agent skill, served over MCP and shipped to plugin installs and the `.mcpb` bundle. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 | `docs/` | Design notes and directory tree. |
@@ -326,7 +343,7 @@ See [`CLAUDE.md`/`AGENTS.md`](./CLAUDE.md) for development guidelines and archit
 
 ## Data source
 
-Data is sourced from the [International Monetary Fund SDMX 3.0 portal](https://data.imf.org/) under the [IMF Copyright and Terms of Use](https://www.imf.org/en/about/copyright-and-terms). The IMF's terms permit redistribution of statistical data with attribution. Each data-returning tool response includes a `source` field with the required attribution: `Source: International Monetary Fund, <dataflow name>, https://data.imf.org/`.
+Data comes from the [IMF data portal](https://data.imf.org/) and [IMF Financial Data](https://www.imf.org/external/np/fin/tad/extarr1.aspx). Cite the IMF, the dataset or report, and the source link when reusing results. `imf_get_database`, `imf_query_dataset` and `imf_get_lending_arrangements` return that attribution in `source`. See the [IMF Copyright and Terms of Use](https://www.imf.org/en/about/copyright-and-terms).
 
 ## Contributing
 
