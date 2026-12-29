@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "imf-mcp-server",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "IMF lending arrangements and SDMX 3.0 data for 190 countries, including WEO, BOP, CPI and FX.",
   "author": { "name": "cyanheads" },
   "repository": {

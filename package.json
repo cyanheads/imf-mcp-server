@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/imf-mcp-server",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "mcpName": "io.github.cyanheads/imf-mcp-server",
   "description": "Query IMF lending arrangements and 100+ SDMX 3.0 dataflows across 190 countries, including WEO projections, BOP, CPI, exchange rates and national accounts. STDIO or Streamable HTTP.",
   "type": "module",

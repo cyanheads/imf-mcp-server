@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Adds imf_get_lending_arrangements for IMF programs and undrawn amounts, indicator search across dataflows, coverage for one key, and code definitions. Period bounds now reach the portal and text observations return as published. imf_dataframe_query refuses json_serialize_plan and some histogram sources.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-15
 
 imf_query_dataset returns publication and update dates, reads OBS_STATUS as well as STATUS, and pages missing series past 20. Discovery pages hold up to 1,000 dataflows or 5,250 codes. Responses without SDMX data fail instead of reading as empty.
