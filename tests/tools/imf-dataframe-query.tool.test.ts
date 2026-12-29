@@ -116,7 +116,9 @@ describe('imfDataframeQuery', () => {
   it('executes SELECT and returns rows', async () => {
     const mockInstance = {
       canvasId: 'canvas-abc',
-      query: vi.fn().mockResolvedValue({ rows: MOCK_ROWS, rowCount: 2 }),
+      query: vi
+        .fn()
+        .mockResolvedValue({ rows: MOCK_ROWS, rowCount: 2, columns: ['time_period', 'value'] }),
     };
     (getCanvas as ReturnType<typeof vi.fn>).mockReturnValue({
       acquire: vi.fn().mockResolvedValue(mockInstance),
@@ -502,6 +504,27 @@ describe('imfDataframeQuery', () => {
     expect(notPermitted?.when).toContain('or names a file instead of a staged table');
   });
 
+  it('declares a query memory failure and tells the caller how to narrow the SQL', async () => {
+    mockCanvasQuery({
+      reject: new McpError(JsonRpcErrorCode.DatabaseError, 'Out of Memory Error', {
+        reason: 'query_out_of_memory',
+      }),
+    });
+    const call = await runToolContract(imfDataframeQuery, {
+      canvas_id: 'canvas-abc',
+      sql: 'SELECT * FROM spilled_cpi',
+    });
+    expect(contractError(call)).toMatchObject({
+      code: JsonRpcErrorCode.DatabaseError,
+      data: {
+        reason: 'query_out_of_memory',
+        canvasId: 'canvas-abc',
+        recovery: { hint: expect.stringContaining('WHERE') },
+      },
+    });
+    expect(JSON.stringify(call.content)).toContain('WHERE');
+  });
+
   it('rethrows an unmapped canvas error untouched rather than mislabeling it', async () => {
     mockCanvasQuery({
       reject: new McpError(
@@ -573,6 +596,39 @@ describe('imfDataframeQuery over a DuckDB canvas', () => {
 
   const textOf = (call: Awaited<ReturnType<typeof run>>) =>
     (call.content as Array<{ type: string; text: string }>)[0]!.text;
+
+  it('keeps repeated names when DuckDB gives each value a distinct key', async () => {
+    const repeated = await run('SELECT 1 AS x, 2 AS x');
+    const named = await run('SELECT 1 AS x, 2 AS "x:1"');
+    for (const call of [repeated, named]) {
+      expect(call.structuredContent).toMatchObject({ rows: [{ x: 1, 'x:1': 2 }] });
+      expect(parseFormattedResult(textOf(call))).toMatchObject({ rows: [{ x: 1, 'x:1': 2 }] });
+    }
+    const empty = await run('SELECT 1 AS x, 2 AS x, 3 AS "x:1" WHERE false');
+    expect(empty.structuredContent).toEqual({ rows: [], row_count: 0, truncated: false });
+  });
+
+  it('reports a column collision when an explicit alias overwrites a generated key', async () => {
+    const call = await run('SELECT 1 AS x, 2 AS x, 3 AS "x:1"');
+    expect(contractError(call).data).toMatchObject({
+      reason: 'invalid_sql',
+      canvasId,
+      recovery: { hint: expect.stringContaining('distinct aliases') },
+    });
+    expect(textOf(call)).toContain('distinct aliases');
+  });
+
+  it('preserves the DuckDB cast guidance on both error surfaces', async () => {
+    const call = await run(`SELECT sum(series_key) FROM ${table}`);
+    expect(contractError(call)).toMatchObject({
+      data: {
+        reason: 'invalid_sql',
+        canvasId,
+        recovery: { hint: expect.stringContaining('TRY_CAST(column AS DOUBLE)') },
+      },
+    });
+    expect(textOf(call)).toContain('TRY_CAST(column AS DOUBLE)');
+  });
 
   it('#77 returns a wide SQL row whole and preserves nested values and newlines', async () => {
     const call = await run(

@@ -73,20 +73,19 @@ type ContractReason =
   | 'missing_table'
   | 'invalid_sql'
   | 'sql_not_permitted'
+  | 'query_out_of_memory'
   | 'sql_execution_error';
 
 /**
- * DataCanvas-layer `data.reason` → this tool's declared contract reasons. The canvas
- * registry, the DuckDB provider, and the read-only SQL gate each throw with
- * framework-level reasons and recovery hints that name methods (`registerTable()`,
- * `describe()`) no MCP client can call, so every reason a `query()` can raise is
- * mapped back onto a reason this tool advertises. An unlisted reason is rethrown
- * untouched rather than mislabeled. `sql_parse_error` is not listed: SELECT-shaped
+ * The registry, provider, and SQL gate share the tool's recovery for each
+ * class of error. Unlisted reasons pass through unchanged.
+ * `sql_parse_error` is not listed: SELECT-shaped
  * SQL that fails to parse surfaces as the gate's `invalid_sql` prepare failure.
  */
 const CANVAS_REASON_MAP: Record<string, ContractReason> = {
   canvas_not_found: 'canvas_not_found',
   missing_table: 'missing_table',
+  query_out_of_memory: 'query_out_of_memory',
   // Statement shape and prepare failures — the same class the local check catches.
   invalid_sql: 'invalid_sql',
   non_select_statement: 'invalid_sql',
@@ -169,7 +168,7 @@ const imfDataframeQueryDefinition = tool('imf_dataframe_query', {
     {
       reason: 'invalid_sql',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'sql is not a single SELECT statement (a leading WITH … SELECT counts as one), or it is SELECT-shaped but fails to prepare — unknown column, unknown function, or a syntax error',
+      when: 'sql is not a single SELECT statement (a leading WITH … SELECT counts as one), fails to prepare due to an unknown column, unknown function or syntax error, or returns rows with colliding column names',
       severity: 'warning',
       recovery:
         'Send exactly one SELECT (or WITH … SELECT) statement and check every column and table name against imf_dataframe_describe.',
@@ -181,6 +180,14 @@ const imfDataframeQueryDefinition = tool('imf_dataframe_query', {
       severity: 'warning',
       recovery:
         'Query only the tables listed by imf_dataframe_describe using plain SELECT features; file-reading functions and catalog introspection are not available here. A column alias, CTE name, or table alias spelled like a DuckDB metadata view (duckdb_tables, pg_class) is refused the same way: rename it.',
+    },
+    {
+      reason: 'query_out_of_memory',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'DuckDB ran out of memory while preparing or running the query',
+      severity: 'warning',
+      recovery:
+        'Filter rows with WHERE before joining or sorting and select fewer columns. The staged tables remain available on this canvas.',
     },
     {
       reason: 'sql_execution_error',
@@ -228,12 +235,13 @@ const imfDataframeQueryDefinition = tool('imf_dataframe_query', {
     } catch (err: unknown) {
       if (!(err instanceof McpError)) throw err;
       const reason = err.data?.reason;
-      const mapped = typeof reason === 'string' ? CANVAS_REASON_MAP[reason] : undefined;
+      const mapped =
+        typeof reason === 'string' && Object.hasOwn(CANVAS_REASON_MAP, reason)
+          ? CANVAS_REASON_MAP[reason]
+          : undefined;
       if (!mapped) throw err;
 
       if (mapped === 'missing_table') {
-        // The framework's own hint names registerTable()/describe(), neither of
-        // which is reachable over MCP — restate it in terms of this server's tools.
         const tableName = err.data?.tableName;
         throw ctx.fail(
           'missing_table',
@@ -245,10 +253,23 @@ const imfDataframeQueryDefinition = tool('imf_dataframe_query', {
         );
       }
 
-      // The layer's own message names the offending statement type, function, or
-      // operator and is already sanitized upstream — keep it; the framework adds
-      // this tool's declared hint for the mapped reason.
-      throw ctx.fail(mapped, err.message, { canvasId: input.canvas_id });
+      // A binder hint can name the cast the expression needs. Keep its identity
+      // so the framework can still replace a generic hint with this tool's own.
+      throw ctx.fail(mapped, err.message, {
+        canvasId: input.canvas_id,
+        ...(reason === 'invalid_sql' && err.data?.recovery ? { recovery: err.data.recovery } : {}),
+      });
+    }
+
+    // DuckDB can assign a repeated name the same suffix as an explicit alias.
+    // The row object has already lost a value, but the column list retains both.
+    if (result.rows.length > 0 && new Set(result.columns).size !== result.columns.length) {
+      throw ctx.fail('invalid_sql', 'Two result columns share the same output name.', {
+        canvasId: input.canvas_id,
+        recovery: {
+          hint: 'Give the selected columns distinct aliases with AS and run the query again.',
+        },
+      });
     }
 
     const response = {
