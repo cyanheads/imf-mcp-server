@@ -6517,7 +6517,7 @@ describe('imfQueryDataset', () => {
       expect(entry('canvas_not_found')).toEqual({
         reason: 'canvas_not_found',
         code: JsonRpcErrorCode.NotFound,
-        when: 'canvas_id names a canvas that has expired, was lost on a server restart, or belongs to another session, and the result was to be staged on it (it spilled, or output_mode="canvas")',
+        when: 'canvas_id names a canvas that has expired, was replaced while idle, was lost on a server restart, or belongs to another session, and the result was to be staged on it (it spilled, or output_mode="canvas")',
         severity: 'warning',
         recovery: NOT_FOUND_RECOVERY,
       });
