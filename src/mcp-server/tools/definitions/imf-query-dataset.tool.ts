@@ -701,7 +701,8 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       'Existing canvas ID to accumulate results into across multiple queries. ' +
         'This selects the destination only; it does not force staging. Use output_mode="canvas" to stage an under-budget result. ' +
         'A canvas_id that has expired fails as canvas_not_found once the result is staged: omit it to stage onto a fresh canvas. ' +
-        'At the canvas cap only a canvas_id you hold can stage; omitted there, auto mode returns the result inline and output_mode="canvas" fails as canvas_capacity_exhausted.',
+        'At the canvas cap only a canvas_id you hold can stage; omitted there, auto mode returns the result inline and output_mode="canvas" fails as canvas_capacity_exhausted. ' +
+        'An HTTP server without authentication first replaces a canvas idle for 10 minutes, so there a canvas_id can stop working before it expires.',
     ),
     output_mode: blankAsUnset(z.enum(['auto', 'canvas']).default('auto')).describe(
       'Result placement. auto stages results over the placement threshold when DataCanvas has room; otherwise returns the complete result inline. ' +
@@ -1135,7 +1136,7 @@ export const imfQueryDataset = tool('imf_query_dataset', {
        */
       reason: 'canvas_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'canvas_id names a canvas that has expired, was lost on a server restart, or belongs to another session, and the result was to be staged on it (it spilled, or output_mode="canvas")',
+      when: 'canvas_id names a canvas that has expired, was replaced while idle, was lost on a server restart, or belongs to another session, and the result was to be staged on it (it spilled, or output_mode="canvas")',
       severity: 'warning',
       recovery:
         'Omit canvas_id to stage the result on a fresh canvas. The tables staged on the expired canvas went with it, so stage again each one you still need.',
@@ -1192,8 +1193,10 @@ export const imfQueryDataset = tool('imf_query_dataset', {
       .optional()
       .describe(
         'Populated when empty or duplicate + members were dropped from key (naming each position and the key queried), ' +
+          'when joined whole keys were folded into one key, ' +
           'when the portal refused the request for the release metadata, ' +
           'when a period bound was set but some observations carry a time_period label the range filter does not recognize, ' +
+          'when the history lookup behind missing_series failed, ' +
           'or when missing_series_offset is past the last missing series; ' +
           'every text that applies appears. Composes with retrieval_guidance, staged or not, when both apply.',
       ),

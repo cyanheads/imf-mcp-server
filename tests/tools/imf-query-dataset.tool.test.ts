@@ -6547,6 +6547,7 @@ describe('imfQueryDataset', () => {
       expect(canvasId).toContain(
         'At the canvas cap only a canvas_id you hold can stage; omitted there, auto mode returns the result inline and output_mode="canvas" fails as canvas_capacity_exhausted.',
       );
+      expect(canvasId).toContain('replaces a canvas idle for 10 minutes');
       expect(schema.properties.truncated?.description).toContain(
         'Inline results always return the full selection.',
       );
